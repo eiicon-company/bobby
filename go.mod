@@ -10,7 +10,7 @@ require (
 	github.com/go-sql-driver/mysql v1.9.3
 	github.com/spf13/cast v1.10.0
 	github.com/stephenafamo/bob v0.41.2-0.20251016212905-96da65fd88a5
-	github.com/stephenafamo/scan v0.7.0
+	github.com/stephenafamo/scan v0.10.0
 	github.com/stretchr/testify v1.11.1
 	github.com/volatiletech/strmangle v0.0.8
 	go.uber.org/dig v1.19.0
