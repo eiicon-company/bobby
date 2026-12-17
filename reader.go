@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"reflect"
 
 	"github.com/getsentry/sentry-go"
 	"github.com/stephenafamo/bob"
@@ -61,7 +62,14 @@ type BaseReaderOf[M any, S ~[]T, T any, ID IDType] interface {
 	// base: base query modifiers (WHERE, etc.)
 	// loads: additional modifiers for eager loading
 	Generator(context.Context, bob.Executor, []SelMod, ...SelMod) chan *BaseGenerator[S]
+
+	// GeneratorByID streams the rows in ascending ID order, reading one batch
+	// of GeneratorBatchSize rows per query (keyset pagination on the ID)
+	GeneratorByID(ctx context.Context, exec bob.Executor, base []SelMod, loads func() []SelMod) chan *BaseGenerator[S]
 }
+
+// GeneratorBatchSize is the number of rows GeneratorByID reads per query.
+const GeneratorBatchSize = 1000
 
 // BaseReader is BaseReaderOf with int IDs.
 type BaseReader[M any, S ~[]T, T any] = BaseReaderOf[M, S, T, int]
@@ -395,3 +403,176 @@ func (b *baseReader[T, S, ID]) Generator(ctx context.Context, tx bob.Executor, b
 
 	return ch
 }
+
+// GeneratorByID streams the rows that match base in ascending ID order. Each
+// batch is one query: WHERE <base> AND id > <last ID of the previous batch>
+// ORDER BY id LIMIT GeneratorBatchSize (id > -1 for the first batch), so no
+// connection of the pool is held between batches (a transaction passed as
+// exec holds its own). Eager loads add their own queries per batch.
+//
+// base must only filter, and loads only load: an ORDER BY, LIMIT, OFFSET or
+// set operation in their mods would break the paging and is an error. They
+// are checked as applied to the query; a contextual mod or a query hook that
+// changes the query when it is built is not checked and must not page it.
+// Each WHERE condition they add is put in parentheses before the ID condition
+// is added, so a raw "a OR b" stays one condition. The model's ID field must
+// hold the id column. loads, which may be nil, is called for each batch,
+// because a bob Preload with a nested ThenLoad keeps the models it loaded and
+// must not be reused across queries. A join that returns one ID on several rows can
+// lose that ID's rows past a batch boundary, since the next batch starts
+// after that ID.
+//
+// Every batch is sent, including an empty last one when the row count is 0
+// or a multiple of GeneratorBatchSize; the channel closes after the last
+// batch or after an error. The next ID is read before a batch is sent, so the
+// consumer may change the rows. A consumer that stops reading must cancel
+// ctx: a pending send then stops and the channel closes without an error.
+func (b *baseReader[T, S, ID]) GeneratorByID(ctx context.Context, tx bob.Executor, base []SelMod, loads func() []SelMod) chan *BaseGenerator[S] {
+	ch := make(chan *BaseGenerator[S])
+
+	send := func(g *BaseGenerator[S]) bool {
+		if generatorBeforeSend != nil {
+			generatorBeforeSend()
+		}
+		select {
+		case ch <- g:
+			return true
+		case <-ctx.Done():
+			return false
+		}
+	}
+	// guard runs after base and loads, on the real query: it records whether
+	// they page the rows and puts each WHERE condition in parentheses.
+	var baseErr error
+	guard := bob.ModFunc[*dialect.SelectQuery](func(q *dialect.SelectQuery) {
+		baseErr = checkPagingFree(q)
+		for i, c := range q.Where.Conditions {
+			switch c := c.(type) {
+			case bob.Expression:
+				q.Where.Conditions[i] = mysql.Group(c)
+			case string:
+				q.Where.Conditions[i] = mysql.Group(mysql.Raw(c))
+			case []byte:
+				q.Where.Conditions[i] = mysql.Group(mysql.Raw(string(c)))
+			}
+		}
+	})
+	batchMods := func(after bob.Expression) []SelMod {
+		mods := append([]SelMod{}, base...)
+		if loads != nil {
+			mods = append(mods, loads()...)
+		}
+		return append(mods, guard,
+			sm.Where(b.idColumn.GT(after)),
+			sm.OrderBy(b.idColumn.String()).Asc(),
+			sm.Limit(GeneratorBatchSize),
+		)
+	}
+
+	go func() {
+		defer close(ch)
+		if generatorDone != nil {
+			defer generatorDone()
+		}
+
+		if !hasIDField[T]() {
+			var zero T
+			send(&BaseGenerator[S]{Err: xerrors.Errorf("GeneratorByID: %T has no integer ID field to page by", zero)})
+			return
+		}
+
+		// The first batch takes every ID above -1, as the earlier SQLBoiler
+		// AllGenerator did; later ones start after the last ID sent.
+		after := mysql.Arg(-1)
+		var last ID
+		for first := true; ; first = false {
+			if ctx.Err() != nil {
+				return
+			}
+
+			query := b.table.Query(batchMods(after)...) // applies the mods, guard included
+			if baseErr != nil {
+				send(&BaseGenerator[S]{Err: xerrors.Errorf("GeneratorByID base: %w", baseErr)})
+				return
+			}
+			rows, err := query.All(ctx, tx)
+			if err != nil {
+				if ctx.Err() == nil {
+					send(&BaseGenerator[S]{Err: xerrors.Errorf("GeneratorByID: %w", err)})
+				}
+				return
+			}
+
+			// Read the next ID before sending, and send no batch whose ID does
+			// not advance: it would repeat rows already sent.
+			full := len(rows) >= GeneratorBatchSize
+			var next ID
+			if full {
+				next, err = extractID[ID](rows[len(rows)-1])
+				if err == nil && !first && next <= last {
+					err = xerrors.Errorf("ID %d of the last row does not advance past %d; is the model's ID field the id column?", next, last)
+				}
+				if err != nil {
+					send(&BaseGenerator[S]{Err: xerrors.Errorf("GeneratorByID last ID: %w", err)})
+					return
+				}
+			}
+
+			if !send(&BaseGenerator[S]{Rows: rows}) || !full {
+				return
+			}
+			last, after = next, mysql.Arg(next)
+		}
+	}()
+
+	return ch
+}
+
+// hasIDField reports whether the model has an integer ID field, which
+// GeneratorByID reads to start the next batch.
+func hasIDField[T any]() bool {
+	t := reflect.TypeFor[T]()
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if t.Kind() != reflect.Struct {
+		return false
+	}
+	f, ok := t.FieldByName("ID")
+	if !ok {
+		return false
+	}
+	ft := f.Type
+	for ft.Kind() == reflect.Pointer {
+		ft = ft.Elem()
+	}
+	switch ft.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return true
+	}
+	return false
+}
+
+// checkPagingFree returns an error when the query orders, limits or offsets
+// its rows, or combines it with another query.
+func checkPagingFree(q *dialect.SelectQuery) error {
+	switch {
+	case len(q.OrderBy.Expressions) > 0:
+		return xerrors.New("it has an ORDER BY")
+	case q.Limit.Count != nil:
+		return xerrors.New("it has a LIMIT")
+	case q.Offset.Count != nil:
+		return xerrors.New("it has an OFFSET")
+	case len(q.Combines.Queries) > 0, len(q.CombinedOrder.Expressions) > 0,
+		q.CombinedLimit.Count != nil, q.CombinedOffset.Count != nil:
+		return xerrors.New("it has a set operation")
+	}
+	return nil
+}
+
+// Test hooks: called before each send and when the generator goroutine ends.
+var (
+	generatorBeforeSend func()
+	generatorDone       func()
+)

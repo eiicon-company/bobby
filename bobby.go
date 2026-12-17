@@ -30,6 +30,7 @@ type (
 // mysql.Expression.
 type IDColumn interface {
 	EQ(bob.Expression) mysql.Expression
+	GT(bob.Expression) mysql.Expression
 	In(...bob.Expression) mysql.Expression
 	String() string
 }

@@ -101,6 +101,29 @@ err = tags.UpsertOnDuplicateKey(ctx, exec, tag)
 
 Each named column gets the value the insert would have written (`VALUES(col)`); a column the insert leaves out (a zero value with a database default) gets its default. Column names must be columns the setter writes. A non-zero `CreatedAt` in the model is written, so a re-saved model keeps it. The row is then read back into the model with `SELECT ... FOR UPDATE`; the write is one statement, the read back a second one. The table needs a single-column `AUTO_INCREMENT` primary key with positive IDs. A table with no writable column besides the primary key has nothing to update, and the call returns an error, as SQLBoiler's `Upsert` does.
 
+## Streaming many rows
+
+`Generator` streams the matching rows through one query and a cursor, holding one connection until the stream ends. `GeneratorByID` reads them in ascending ID order, one query of `GeneratorBatchSize` (1000) rows at a time (`WHERE id > <last ID> ORDER BY id LIMIT 1000`, `id > -1` for the first batch), so no pooled connection is held between batches:
+
+```go
+ctx, cancel := context.WithCancel(ctx)
+defer cancel() // lets the generator stop when the loop returns early
+
+loads := func() []bobby.SelMod { return nil } // or eager loads, built fresh for each batch
+for g := range users.GeneratorByID(ctx, exec, nil, loads) {
+	if g.Err != nil {
+		return g.Err
+	}
+	for _, u := range g.Rows {
+		// ...
+	}
+}
+```
+
+- The base mods must only filter, and `loads` only load: an `ORDER BY`, `LIMIT`, `OFFSET` or set operation in them is an error. They are checked as applied to the query; contextual mods and query hooks that change the query when it is built are not checked and must not page it. Each `WHERE` condition is put in parentheses before the ID condition is added. The model's `ID` field must hold the id column. A join that returns one ID on several rows can lose that ID's rows past a batch boundary, since the next batch starts after that ID.
+- `loads` is called for each batch. A bob `Preload` with a nested `ThenLoad` keeps the models it loaded, so build such mods fresh rather than reusing one value. A `Preload` joins into the batch query; a `ThenLoad` runs its own query for each non-empty batch.
+- Every batch is sent, including an empty last one when the row count is 0 or a multiple of 1000. A consumer that stops reading must cancel `ctx`; the generator then stops and closes the channel without an error.
+
 ## License
 
 MIT License - see [LICENSE](LICENSE) file for details
