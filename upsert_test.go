@@ -191,23 +191,19 @@ func TestUpsertOnDuplicateKey_KeyWithoutAutoIncrement(t *testing.T) {
 	db, err := dbMain.Conn()
 	require.NoError(t, err)
 
-	ctx := context.Background()
-	exec := bob.NewDB(db)
 	repo := NewBaseRepoOf[int32](db, models.Codes, models.Codes.Columns.ID, scan.StructMapper[*models.Code](), dbinfo.Codes)
-	defer func() {
-		_, err := db.ExecContext(context.Background(), "DELETE FROM codes WHERE id = 42")
-		require.NoError(t, err)
-	}()
+	rec := &recordingExec{Executor: bob.NewDB(db)}
 
-	m := &models.Code{ID: 42, Label: "a"}
-	require.NoError(t, repo.UpsertOnDuplicateKey(ctx, exec, m))
-	assert.Equal(t, int32(42), m.ID)
-	assert.Equal(t, "a", m.Label)
+	err = repo.UpsertOnDuplicateKey(context.Background(), rec, &models.Code{ID: 42, Label: "a"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "AUTO_INCREMENT")
+	assert.Empty(t, rec.queries, "rejected before any SQL")
+}
 
-	m = &models.Code{ID: 42, Label: "b"}
-	require.NoError(t, repo.UpsertOnDuplicateKey(ctx, exec, m))
-	assert.Equal(t, int32(42), m.ID)
-	assert.Equal(t, "b", m.Label)
+func TestIsAutoIncrementPK(t *testing.T) {
+	assert.True(t, isAutoIncrementPK[*models.Tag]("id"))
+	assert.False(t, isAutoIncrementPK[*models.Tag]("code"))
+	assert.False(t, isAutoIncrementPK[*models.Code]("id"))
 }
 
 func TestUpsertOnDuplicateKey_Uint64AboveMaxInt64(t *testing.T) {

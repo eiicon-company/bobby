@@ -479,10 +479,13 @@ func (b *baseWriter[T, S, TSet, C, ID]) UpsertLegacy(ctx context.Context, tx bob
 // boil.Infer(). updateColumns must be columns the setter can write.
 //
 // It then reads the inserted or updated row back into m with a locking read,
-// so a transaction sees the latest row, preserving m's R field. The table
-// needs a single-column integer primary key: the statement also sets
-// pk = LAST_INSERT_ID(pk), so the driver reports the updated row's ID; for a
-// key without AUTO_INCREMENT an inserted row is found by m's ID.
+// so a transaction sees the latest row, preserving m's R field.
+//
+// The table needs a single-column AUTO_INCREMENT primary key with positive
+// IDs, which is checked from the model's db tags before any SQL: the
+// statement also sets pk = LAST_INSERT_ID(pk), so the driver reports the ID
+// of an updated row as well as of an inserted one, and MySQL allows no other
+// AUTO_INCREMENT column that could report a different number.
 func (b *baseWriter[T, S, TSet, C, ID]) UpsertOnDuplicateKey(ctx context.Context, tx bob.Executor, m T, updateColumns ...string) error {
 	if reflect.ValueOf(m).IsNil() {
 		return xerrors.New("UpsertOnDuplicateKey: nil model")
@@ -492,6 +495,9 @@ func (b *baseWriter[T, S, TSet, C, ID]) UpsertOnDuplicateKey(ctx context.Context
 		return xerrors.Errorf("UpsertOnDuplicateKey needs a single-column primary key, got %v", pks)
 	}
 	pk := pks[0]
+	if !isAutoIncrementPK[T](pk) {
+		return xerrors.Errorf("UpsertOnDuplicateKey needs an AUTO_INCREMENT primary key, %q is not one", pk)
+	}
 
 	writable := setterColumns[TSet]()
 	if len(updateColumns) == 0 {
@@ -522,7 +528,7 @@ func (b *baseWriter[T, S, TSet, C, ID]) UpsertOnDuplicateKey(ctx context.Context
 		return xerrors.Errorf("UpsertOnDuplicateKey execute: %w", err)
 	}
 
-	id, err := upsertedID[ID](res, m)
+	id, err := upsertedID[ID](res)
 	if err != nil {
 		return xerrors.Errorf("UpsertOnDuplicateKey: %w", err)
 	}
@@ -535,29 +541,38 @@ func (b *baseWriter[T, S, TSet, C, ID]) UpsertOnDuplicateKey(ctx context.Context
 	return nil
 }
 
-// upsertedID returns the ID of the row an upsert wrote: the driver's last
-// insert ID (an int64, so an unsigned ID above math.MaxInt64 comes back
-// negative and is turned back), or m's ID when that is 0, which happens when
-// a key without AUTO_INCREMENT was inserted.
-func upsertedID[ID IDType, T any](res sql.Result, m T) (ID, error) {
+// upsertedID returns the ID of the row an upsert wrote, from the driver's
+// last insert ID. The driver returns an int64, so an unsigned ID above
+// math.MaxInt64 comes back negative and is turned back.
+func upsertedID[ID IDType](res sql.Result) (ID, error) {
 	lastID, err := res.LastInsertId()
 	if err != nil {
 		return 0, xerrors.Errorf("last insert id: %w", err)
 	}
-	if lastID < 0 {
+	switch {
+	case lastID < 0:
 		return unsignedToID[ID](uint64(lastID))
-	}
-	if lastID > 0 {
+	case lastID > 0:
 		return signedToID[ID](lastID)
+	default:
+		return 0, xerrors.New("the database reported no ID")
 	}
-	id, err := extractID[ID](m)
-	if err != nil {
-		return 0, xerrors.Errorf("model ID: %w", err)
+}
+
+// isAutoIncrementPK reports whether the model has a field whose db tag names
+// col as an AUTO_INCREMENT primary key, as bob generates (db:"id,pk,autoincr").
+func isAutoIncrementPK[T any](col string) bool {
+	t := reflect.TypeFor[T]()
+	if t.Kind() == reflect.Pointer {
+		t = t.Elem()
 	}
-	if id == 0 {
-		return 0, xerrors.New("no ID: the database reported none and the model has none")
+	for i := 0; i < t.NumField(); i++ {
+		parts := strings.Split(t.Field(i).Tag.Get("db"), ",")
+		if parts[0] == col && slices.Contains(parts[1:], "pk") && slices.Contains(parts[1:], "autoincr") {
+			return true
+		}
 	}
-	return id, nil
+	return false
 }
 
 // keepCreatedAt sets the setter's CreatedAt from the model when the model has
