@@ -61,7 +61,14 @@ type BaseReaderOf[M any, S ~[]T, T any, ID IDType] interface {
 	// base: base query modifiers (WHERE, etc.)
 	// loads: additional modifiers for eager loading
 	Generator(context.Context, bob.Executor, []SelMod, ...SelMod) chan *BaseGenerator[S]
+
+	// GeneratorByID streams the rows in ascending ID order, reading one batch
+	// of GeneratorBatchSize rows per query (keyset pagination on the ID)
+	GeneratorByID(context.Context, bob.Executor, []SelMod, ...SelMod) chan *BaseGenerator[S]
 }
+
+// GeneratorBatchSize is the number of rows GeneratorByID reads per query.
+const GeneratorBatchSize = 1000
 
 // BaseReader is BaseReaderOf with int IDs.
 type BaseReader[M any, S ~[]T, T any] = BaseReaderOf[M, S, T, int]
@@ -390,6 +397,69 @@ func (b *baseReader[T, S, ID]) Generator(ctx context.Context, tx bob.Executor, b
 		// Check for cursor errors
 		if err := cursor.Err(); err != nil {
 			ch <- &BaseGenerator[S]{Err: xerrors.Errorf("Generator cursor error: %w", err)}
+		}
+	}()
+
+	return ch
+}
+
+// GeneratorByID streams the rows that match base in ascending ID order. Each
+// batch is one query: WHERE <base> AND id > <last ID of the previous batch>
+// ORDER BY id LIMIT GeneratorBatchSize, with loads applied to it, so no
+// connection is held between batches and eager loads run per batch.
+//
+// Every batch is sent, including an empty last one when the row count is 0
+// or a multiple of GeneratorBatchSize; the channel closes after the last
+// batch or an error. When ctx is done the goroutine stops sending and closes
+// the channel without an error, so a consumer that stops reading early must
+// cancel ctx to let it finish.
+func (b *baseReader[T, S, ID]) GeneratorByID(ctx context.Context, tx bob.Executor, base []SelMod, loads ...SelMod) chan *BaseGenerator[S] {
+	ch := make(chan *BaseGenerator[S])
+
+	send := func(g *BaseGenerator[S]) bool {
+		select {
+		case ch <- g:
+			return true
+		case <-ctx.Done():
+			return false
+		}
+	}
+
+	go func() {
+		defer close(ch)
+
+		var last ID
+		for first := true; ; first = false {
+			if ctx.Err() != nil {
+				return
+			}
+
+			mods := append([]SelMod{}, base...)
+			if !first {
+				mods = append(mods, sm.Where(b.idColumn.GT(mysql.Arg(last))))
+			}
+			mods = append(mods, sm.OrderBy(b.idColumn.String()).Asc(), sm.Limit(GeneratorBatchSize))
+			mods = append(mods, loads...)
+
+			rows, err := b.table.Query(mods...).All(ctx, tx)
+			if err != nil {
+				if ctx.Err() == nil {
+					send(&BaseGenerator[S]{Err: xerrors.Errorf("GeneratorByID: %w", err)})
+				}
+				return
+			}
+			if !send(&BaseGenerator[S]{Rows: rows}) {
+				return
+			}
+			if len(rows) < GeneratorBatchSize {
+				return
+			}
+
+			last, err = extractID[ID](rows[len(rows)-1])
+			if err != nil {
+				send(&BaseGenerator[S]{Err: xerrors.Errorf("GeneratorByID last ID: %w", err)})
+				return
+			}
 		}
 	}()
 
