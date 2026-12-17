@@ -120,8 +120,8 @@ for g := range users.GeneratorByID(ctx, exec, nil, loads) {
 }
 ```
 
-- The base mods must only filter: an `ORDER BY`, `LIMIT` or `OFFSET` in them is an error. A join that returns one ID on several rows can split them across batches.
-- `loads` is called for each batch. A bob `Preload` with a nested `ThenLoad` keeps the models it loaded, so build such mods fresh rather than reusing one value; eager loads add their own queries.
+- The base mods must only filter: an `ORDER BY`, `LIMIT`, `OFFSET` or set operation in them is an error. Each of their `WHERE` conditions is put in parentheses before the ID condition is added. A join that returns one ID on several rows can lose that ID's rows past a batch boundary, since the next batch starts after that ID.
+- `loads` is called for each batch. A bob `Preload` with a nested `ThenLoad` keeps the models it loaded, so build such mods fresh rather than reusing one value; eager loads add their own queries to each batch.
 - Every batch is sent, including an empty last one when the row count is 0 or a multiple of 1000. A consumer that stops reading must cancel `ctx`; the generator then stops and closes the channel without an error.
 
 ## License

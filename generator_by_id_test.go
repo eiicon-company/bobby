@@ -202,9 +202,11 @@ func TestBaseReader_GeneratorByID_RejectsPagingBase(t *testing.T) {
 	reader := NewBaseReader(db, models.Banners, models.Banners.Columns.ID, scan.StructMapper[*models.Banner]())
 
 	for name, mod := range map[string]SelMod{
-		"order":  sm.OrderBy(models.Banners.Columns.ID).Desc(),
-		"limit":  sm.Limit(5),
-		"offset": sm.Offset(5),
+		"order":          sm.OrderBy(models.Banners.Columns.ID).Desc(),
+		"limit":          sm.Limit(5),
+		"offset":         sm.Offset(5),
+		"union":          sm.Union(models.Banners.Query()),
+		"combined limit": sm.LimitCombined(5),
 	} {
 		t.Run(name, func(t *testing.T) {
 			rec := &recordingExec{Executor: bob.NewDB(db)}
@@ -230,4 +232,35 @@ func TestBaseReader_GeneratorByID_QueryError(t *testing.T) {
 	}
 	require.Len(t, errs, 1)
 	assert.Error(t, errs[0])
+}
+
+func TestBaseReader_GeneratorByID_RawOrCondition(t *testing.T) {
+	db, err := dbMain.Conn()
+	require.NoError(t, err)
+	reader := NewBaseReader(db, models.Banners, models.Banners.Columns.ID, scan.StructMapper[*models.Banner]())
+
+	// ID 250000 is "a"; 250001..251000 are "b". Without parentheses the ID
+	// condition would bind only to the "b" side and repeat 250000.
+	_, err = db.ExecContext(context.Background(), "INSERT INTO banners (id, name) VALUES (250000, 'a')")
+	require.NoError(t, err)
+	values := make([]string, 1000)
+	for i := range values {
+		values[i] = fmt.Sprintf("(%d, 'b')", 250001+i)
+	}
+	_, err = db.ExecContext(context.Background(), "INSERT INTO banners (id, name) VALUES "+strings.Join(values, ","))
+	require.NoError(t, err)
+	defer deleteBannerRange(t, db, 250000, 1001)
+
+	base := []SelMod{sm.Where(mysql.Raw("name = 'a' OR name = 'b'"))}
+	seen := map[int32]int{}
+	for g := range reader.GeneratorByID(context.Background(), bob.NewDB(db), base, nil) {
+		require.NoError(t, g.Err)
+		for _, r := range g.Rows {
+			seen[r.ID]++
+		}
+	}
+	assert.Len(t, seen, 1001)
+	for id, n := range seen {
+		assert.Equal(t, 1, n, "ID %d sent once", id)
+	}
 }
