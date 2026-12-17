@@ -58,6 +58,7 @@ type baseWriter[T BaseModel[TSet], S ~[]T, TSet BaseSetter[T], C bob.Expression,
 	idColumn IDColumn
 	reader   BaseReaderOf[T, S, T, ID] // For finding records before update/delete
 	infos    any                       // dbinfo table info for accessing column defaults
+	opts     options
 }
 
 // NewBaseWriter creates a new base writer
@@ -67,8 +68,9 @@ func NewBaseWriter[T BaseModel[TSet], S ~[]T, TSet BaseSetter[T], C bob.Expressi
 	idColumn IDColumn,
 	reader BaseReader[T, S, T],
 	infos any, // dbinfo table info (e.g., dbinfo.Users)
+	opts ...Option,
 ) BaseWriter[T, S, TSet] {
-	return NewBaseWriterOf[int](db, table, idColumn, reader, infos)
+	return NewBaseWriterOf[int](db, table, idColumn, reader, infos, opts...)
 }
 
 // NewBaseWriterOf is NewBaseWriter for a primary key of the Go type ID.
@@ -78,6 +80,7 @@ func NewBaseWriterOf[ID IDType, T BaseModel[TSet], S ~[]T, TSet BaseSetter[T], C
 	idColumn IDColumn,
 	reader BaseReaderOf[T, S, T, ID],
 	infos any,
+	opts ...Option,
 ) BaseWriterOf[T, S, TSet, ID] {
 	return &baseWriter[T, S, TSet, C, ID]{
 		db:       db,
@@ -85,6 +88,7 @@ func NewBaseWriterOf[ID IDType, T BaseModel[TSet], S ~[]T, TSet BaseSetter[T], C
 		idColumn: idColumn,
 		reader:   reader,
 		infos:    infos,
+		opts:     buildOptions(opts),
 	}
 }
 
@@ -327,20 +331,25 @@ func shouldSkipFieldForUpdate(field reflect.StructField, modelFieldVal reflect.V
 	return false
 }
 
-// buildSetterForCreate creates a Setter for Create operation
-// Following apirepo/base.go logic (boil.Infer() + boil.Greylist() for booleans):
-// - Include non-zero fields
-// - Always include Bool fields (even if false)
-// - Exclude CreatedAt/UpdatedAt (use DB defaults)
-// - Skip zero-value fields that have DB defaults
+// buildSetterForCreate creates a Setter for Create operation:
+//   - Include non-zero fields
+//   - Exclude CreatedAt/UpdatedAt (use DB defaults)
+//   - Skip zero-value fields that have DB defaults, a false bool included
+//     (buildSetterForCreateWith with WithZeroBools writes plain bools always)
 func buildSetterForCreate[T BaseModel[TSet], TSet BaseSetter[T]](model T, infos any) TSet {
+	return buildSetterForCreateWith[T, TSet](model, infos, options{})
+}
+
+// buildSetterForCreateWith is buildSetterForCreate with the repository's options.
+func buildSetterForCreateWith[T BaseModel[TSet], TSet BaseSetter[T]](model T, infos any, opts options) TSet {
 	modelVal := reflect.ValueOf(model).Elem()
 	var zeroSetter TSet
 	setterVal := reflect.New(reflect.TypeOf(zeroSetter).Elem()).Elem()
 
 	for i := 0; i < modelVal.NumField(); i++ {
 		field := modelVal.Type().Field(i)
-		if shouldSkipFieldForCreate(field, modelVal.Field(i), infos) {
+		forced := opts.writeZeroBools && field.IsExported() && field.Type.Kind() == reflect.Bool
+		if !forced && shouldSkipFieldForCreate(field, modelVal.Field(i), infos) {
 			continue
 		}
 		callSetterMethod(setterVal.FieldByName(field.Name), modelVal.Field(i))
@@ -378,7 +387,7 @@ func buildSetterForUpdate[T BaseModel[TSet], TSet BaseSetter[T]](model T) TSet {
 // Create inserts a new record using generics without reflection or type assertions
 func (b *baseWriter[T, S, TSet, C, ID]) Create(ctx context.Context, tx bob.Executor, m T) error {
 	// Use generic setter builder following apirepo/base.go logic
-	setter := buildSetterForCreate[T, TSet](m, b.infos)
+	setter := buildSetterForCreateWith[T, TSet](m, b.infos, b.opts)
 
 	// Use the table's Insert method directly (no reflection, no type assertion)
 	insertQuery := b.table.Insert(setter)
@@ -518,7 +527,7 @@ func (b *baseWriter[T, S, TSet, C, ID]) UpsertOnDuplicateKey(ctx context.Context
 		}
 	}
 
-	setter := buildSetterForCreate[T, TSet](m, b.infos)
+	setter := buildSetterForCreateWith[T, TSet](m, b.infos, b.opts)
 	keepCreatedAt(m, setter)
 
 	quotedPK := "`" + strings.ReplaceAll(pk, "`", "``") + "`"

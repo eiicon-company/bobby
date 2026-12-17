@@ -41,6 +41,30 @@ type IDType interface {
 	~int | ~int8 | ~int16 | ~int32 | ~int64 | ~uint | ~uint8 | ~uint16 | ~uint32 | ~uint64
 }
 
+// Option configures a repository or writer built by a constructor.
+type Option func(*options)
+
+type options struct {
+	writeZeroBools bool
+}
+
+// WithZeroBools makes Create and UpsertOnDuplicateKey write every plain bool
+// field of the model, false included. Without it a false bool whose column
+// has a database default is left out, so the column gets its default, which
+// for DEFAULT 1 is true. SQLBoiler models written with boil.Greylist of their
+// bool columns behave as with this option.
+func WithZeroBools() Option {
+	return func(o *options) { o.writeZeroBools = true }
+}
+
+func buildOptions(opts []Option) options {
+	var o options
+	for _, opt := range opts {
+		opt(&o)
+	}
+	return o
+}
+
 // BaseSetter is a type alias for Bob ORM Setter with generic type constraints
 type BaseSetter[T any] = orm.Setter[T, *dialect.InsertQuery, *dialect.UpdateQuery]
 
@@ -84,8 +108,9 @@ func NewBaseRepo[T BaseModel[TSet], S ~[]T, TSet BaseSetter[T], C bob.Expression
 	idColumn IDColumn,
 	mapper scan.Mapper[T], // Bob ORM generated mapper (e.g., models.BannerMapper())
 	infos any, // dbinfo table info (e.g., dbinfo.Banners)
+	opts ...Option,
 ) BaseRepo[T, S, TSet] {
-	return NewBaseRepoOf[int](db, table, idColumn, mapper, infos)
+	return NewBaseRepoOf[int](db, table, idColumn, mapper, infos, opts...)
 }
 
 // NewBaseRepoOf is NewBaseRepo for a primary key of the Go type ID, e.g.
@@ -96,6 +121,7 @@ func NewBaseRepoOf[ID IDType, T BaseModel[TSet], S ~[]T, TSet BaseSetter[T], C b
 	idColumn IDColumn,
 	mapper scan.Mapper[T],
 	infos any,
+	opts ...Option,
 ) BaseRepoOf[T, S, TSet, ID] {
 	// Create reader first
 	tableQuerier, ok := any(table).(TableQuerier[T, S])
@@ -117,6 +143,7 @@ func NewBaseRepoOf[ID IDType, T BaseModel[TSet], S ~[]T, TSet BaseSetter[T], C b
 		idColumn: idColumn,
 		reader:   reader,
 		infos:    infos,
+		opts:     buildOptions(opts),
 	}
 
 	return &baseRepo[T, S, TSet, C, ID]{

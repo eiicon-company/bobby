@@ -101,6 +101,16 @@ err = tags.UpsertOnDuplicateKey(ctx, exec, tag)
 
 Each named column gets the value the insert would have written (`VALUES(col)`); a column the insert leaves out (a zero value with a database default) gets its default. Column names must be columns the setter writes. A non-zero `CreatedAt` in the model is written, so a re-saved model keeps it. The row is then read back into the model with `SELECT ... FOR UPDATE`; the write is one statement, the read back a second one. The table needs a single-column `AUTO_INCREMENT` primary key with positive IDs. A table with no writable column besides the primary key has nothing to update, and the call returns an error, as SQLBoiler's `Upsert` does.
 
+## Options
+
+Constructors take options after their arguments:
+
+- `WithZeroBools()`: `Create` and `UpsertOnDuplicateKey` write every plain `bool` field, `false` included. Without it a `false` bool whose column has a database default is left out, so a `DEFAULT 1` column becomes true. Use it for models that SQLBoiler wrote with `boil.Greylist` of their bool columns.
+
+```go
+repo := bobby.NewBaseRepoOf[types.Uint64](db, models.Users, models.Users.Columns.ID, scan.StructMapper[*models.User](), dbinfo.Users, bobby.WithZeroBools())
+```
+
 ## Streaming many rows
 
 `Generator` streams the matching rows through one query and a cursor, holding one connection until the stream ends. `GeneratorByID` reads them in ascending ID order, one query of `GeneratorBatchSize` (1000) rows at a time (`WHERE id > <last ID> ORDER BY id LIMIT 1000`, `id > -1` for the first batch), so no pooled connection is held between batches:
