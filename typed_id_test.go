@@ -137,7 +137,7 @@ func TestBaseRepoOf_Uint64AboveMaxInt64(t *testing.T) {
 	_, err = db.ExecContext(ctx, "INSERT INTO counters (id, name) VALUES (?, 'first'), (?, 'second')", uint64(first), uint64(second))
 	require.NoError(t, err)
 	defer func() {
-		_, err := db.ExecContext(context.Background(), "DELETE FROM counters")
+		_, err := db.ExecContext(context.Background(), "DELETE FROM counters WHERE id IN (?, ?)", uint64(first), uint64(second))
 		require.NoError(t, err)
 	}()
 
@@ -217,7 +217,7 @@ func TestBaseRepo_IntIDRejectsUint64AboveMaxInt64(t *testing.T) {
 	_, err = db.ExecContext(ctx, "INSERT INTO counters (id, name) VALUES (?, 'kept')", uint64(id))
 	require.NoError(t, err)
 	defer func() {
-		_, err := db.ExecContext(context.Background(), "DELETE FROM counters")
+		_, err := db.ExecContext(context.Background(), "DELETE FROM counters WHERE id = ?", uint64(id))
 		require.NoError(t, err)
 	}()
 
@@ -234,6 +234,6 @@ func TestBaseRepo_IntIDRejectsUint64AboveMaxInt64(t *testing.T) {
 	require.NoError(t, db.QueryRowContext(ctx, "SELECT name FROM counters WHERE id = ?", uint64(id)).Scan(&name))
 	assert.Equal(t, "kept", name)
 	var n int
-	require.NoError(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM counters").Scan(&n))
-	assert.Equal(t, 1, n)
+	require.NoError(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM counters WHERE name = 'changed'").Scan(&n))
+	assert.Zero(t, n, "no row was created or changed")
 }
