@@ -42,7 +42,7 @@ type BaseWriter[T BaseModel[TSet], S ~[]T, TSet BaseSetter[T]] interface {
 type baseWriter[T BaseModel[TSet], S ~[]T, TSet BaseSetter[T], C bob.Expression] struct {
 	db       *sql.DB
 	table    *mysql.Table[T, S, TSet, C] // Bob ORM table with proper Setter constraint
-	idColumn mysql.Expression
+	idColumn IDColumn
 	reader   BaseReader[T, S, T] // For finding records before update/delete
 	infos    any                 // dbinfo table info for accessing column defaults
 }
@@ -51,7 +51,7 @@ type baseWriter[T BaseModel[TSet], S ~[]T, TSet BaseSetter[T], C bob.Expression]
 func NewBaseWriter[T BaseModel[TSet], S ~[]T, TSet BaseSetter[T], C bob.Expression](
 	db *sql.DB,
 	table *mysql.Table[T, S, TSet, C], // Bob ORM table
-	idColumn mysql.Expression,
+	idColumn IDColumn,
 	reader BaseReader[T, S, T],
 	infos any, // dbinfo table info (e.g., dbinfo.Users)
 ) BaseWriter[T, S, TSet] {
