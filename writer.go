@@ -8,6 +8,7 @@ import (
 	"math"
 	"reflect"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gigawattio/metaflector"
@@ -15,6 +16,7 @@ import (
 	"github.com/stephenafamo/bob"
 	"github.com/stephenafamo/bob/dialect/mysql"
 	"github.com/stephenafamo/bob/dialect/mysql/dm"
+	"github.com/stephenafamo/bob/dialect/mysql/im"
 	"github.com/volatiletech/strmangle"
 	"golang.org/x/xerrors"
 
@@ -34,6 +36,9 @@ type BaseWriterOf[T BaseModel[TSet], S ~[]T, TSet BaseSetter[T], ID IDType] inte
 	Upsert(context.Context, bob.Executor, T) error
 	// UpsertLegacy uses Create or Update based on ID
 	UpsertLegacy(context.Context, bob.Executor, T) error
+	// UpsertOnDuplicateKey inserts the record, or updates the row whose
+	// primary or unique key it collides with, in one statement
+	UpsertOnDuplicateKey(ctx context.Context, exec bob.Executor, m T, updateColumns ...string) error
 	// Delete removes a record by ID
 	Delete(context.Context, bob.Executor, ID) error
 }
@@ -456,6 +461,84 @@ func (b *baseWriter[T, S, TSet, C, ID]) UpsertLegacy(ctx context.Context, tx bob
 	}
 
 	return b.Create(ctx, tx, m)
+}
+
+// UpsertOnDuplicateKey runs INSERT ... ON DUPLICATE KEY UPDATE, so a
+// concurrent insert of the same unique key updates the existing row instead
+// of failing, which UpsertLegacy's read-then-write cannot promise.
+//
+// It inserts the columns Create would. When the insert collides with the
+// primary key or a unique key, it sets each of updateColumns to the value the
+// insert would have written (VALUES(col); a column the insert left out gets
+// its default). With no updateColumns it sets every column the setter can
+// write except the primary key, as SQLBoiler's Upsert does with
+// boil.Infer(). It then reads the inserted or updated row back into m,
+// preserving m's R field.
+//
+// The table needs a single-column integer primary key: the statement also
+// sets pk = LAST_INSERT_ID(pk), so the driver reports the updated row's ID.
+func (b *baseWriter[T, S, TSet, C, ID]) UpsertOnDuplicateKey(ctx context.Context, tx bob.Executor, m T, updateColumns ...string) error {
+	pks := b.table.PrimaryKey().Names()
+	if len(pks) != 1 {
+		return xerrors.Errorf("UpsertOnDuplicateKey needs a single-column primary key, got %v", pks)
+	}
+	pk := pks[0]
+
+	if len(updateColumns) == 0 {
+		for _, col := range setterColumns[TSet]() {
+			if col != pk {
+				updateColumns = append(updateColumns, col)
+			}
+		}
+	}
+
+	setter := buildSetterForCreate[T, TSet](m, b.infos)
+	quotedPK := "`" + strings.ReplaceAll(pk, "`", "``") + "`"
+	query, args, err := bob.Build(ctx, b.table.Insert(setter, im.OnDuplicateKeyUpdate(
+		im.UpdateWithValues(updateColumns...),
+		im.UpdateCol(pk).To(mysql.Raw("LAST_INSERT_ID("+quotedPK+")")),
+	)))
+	if err != nil {
+		return xerrors.Errorf("UpsertOnDuplicateKey build: %w", err)
+	}
+	// bob's Exec returns only the affected row count; the ID needs sql.Result.
+	res, err := tx.ExecContext(ctx, query, args...)
+	if err != nil {
+		return xerrors.Errorf("UpsertOnDuplicateKey execute: %w", err)
+	}
+
+	lastID, err := res.LastInsertId()
+	if err != nil {
+		return xerrors.Errorf("UpsertOnDuplicateKey last insert id: %w", err)
+	}
+	id, err := signedToID[ID](lastID)
+	if err != nil {
+		return xerrors.Errorf("UpsertOnDuplicateKey last insert id: %w", err)
+	}
+
+	saved, err := b.reader.Find(ctx, tx, id)
+	if err != nil {
+		return xerrors.Errorf("UpsertOnDuplicateKey reload id=%d: %w", id, err)
+	}
+	copyWithPreservedR(m, saved)
+	return nil
+}
+
+// setterColumns returns the columns a bob setter can write, from its db tags.
+// bob leaves generated columns out of the setter.
+func setterColumns[TSet any]() []string {
+	t := reflect.TypeFor[TSet]()
+	if t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	cols := make([]string, 0, t.NumField())
+	for i := 0; i < t.NumField(); i++ {
+		name, _, _ := strings.Cut(t.Field(i).Tag.Get("db"), ",")
+		if name != "" && name != "-" {
+			cols = append(cols, name)
+		}
+	}
+	return cols
 }
 
 // Delete removes a record by ID using generics without reflection or type assertions

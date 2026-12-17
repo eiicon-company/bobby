@@ -22,6 +22,7 @@ func Where[Q mysql.Filterable]() struct {
 	OrganizationPlanBuyers organizationPlanBuyerWhere[Q]
 	OrganizationPlans      organizationPlanWhere[Q]
 	Organizations          organizationWhere[Q]
+	Tags                   tagWhere[Q]
 } {
 	return struct {
 		Banners                bannerWhere[Q]
@@ -29,11 +30,13 @@ func Where[Q mysql.Filterable]() struct {
 		OrganizationPlanBuyers organizationPlanBuyerWhere[Q]
 		OrganizationPlans      organizationPlanWhere[Q]
 		Organizations          organizationWhere[Q]
+		Tags                   tagWhere[Q]
 	}{
 		Banners:                buildBannerWhere[Q](Banners.Columns),
 		Counters:               buildCounterWhere[Q](Counters.Columns),
 		OrganizationPlanBuyers: buildOrganizationPlanBuyerWhere[Q](OrganizationPlanBuyers.Columns),
 		OrganizationPlans:      buildOrganizationPlanWhere[Q](OrganizationPlans.Columns),
 		Organizations:          buildOrganizationWhere[Q](Organizations.Columns),
+		Tags:                   buildTagWhere[Q](Tags.Columns),
 	}
 }

@@ -1,0 +1,165 @@
+package bobby
+
+import (
+	"context"
+	"database/sql"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/stephenafamo/bob"
+	"github.com/stephenafamo/scan"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	dbinfo "github.com/eiicon-company/bobby/internal/testdbinfo"
+	models "github.com/eiicon-company/bobby/internal/testmodels"
+)
+
+func newTagRepo(db *sql.DB) BaseRepoOf[*models.Tag, models.TagSlice, *models.TagSetter, int32] {
+	return NewBaseRepoOf[int32](db, models.Tags, models.Tags.Columns.ID, scan.StructMapper[*models.Tag](), dbinfo.Tags)
+}
+
+type tagRow struct {
+	id          int32
+	label, note string
+	hits        int32
+	count       int
+}
+
+func readTag(t *testing.T, db *sql.DB, code string) tagRow {
+	t.Helper()
+	var r tagRow
+	require.NoError(t, db.QueryRowContext(context.Background(),
+		"SELECT id, label, note, hits FROM tags WHERE code = ?", code).Scan(&r.id, &r.label, &r.note, &r.hits))
+	require.NoError(t, db.QueryRowContext(context.Background(),
+		"SELECT COUNT(*) FROM tags WHERE code = ?", code).Scan(&r.count))
+	return r
+}
+
+func deleteTags(t *testing.T, db *sql.DB, codes ...string) {
+	t.Helper()
+	for _, code := range codes {
+		_, err := db.ExecContext(context.Background(), "DELETE FROM tags WHERE code = ?", code)
+		require.NoError(t, err)
+	}
+}
+
+func TestUpsertOnDuplicateKey(t *testing.T) {
+	db, err := dbMain.Conn()
+	require.NoError(t, err)
+
+	ctx := context.Background()
+	exec := bob.NewDB(db)
+	repo := newTagRepo(db)
+
+	t.Run("inserts a new row and reads it back", func(t *testing.T) {
+		defer deleteTags(t, db, "insert")
+
+		m := &models.Tag{Code: "insert", Label: "first", Hits: 3}
+		require.NoError(t, repo.UpsertOnDuplicateKey(ctx, exec, m, "label"))
+
+		got := readTag(t, db, "insert")
+		assert.Equal(t, 1, got.count)
+		assert.Equal(t, got.id, m.ID, "m carries the new ID")
+		assert.Equal(t, "none", m.Note, "m carries the column default")
+		assert.False(t, m.CreatedAt.IsZero())
+	})
+
+	t.Run("updates only the given columns of the colliding row", func(t *testing.T) {
+		defer deleteTags(t, db, "named")
+		_, err := db.ExecContext(ctx, "INSERT INTO tags (code, label, note, hits) VALUES ('named', 'old', 'kept', 7)")
+		require.NoError(t, err)
+		before := readTag(t, db, "named")
+
+		m := &models.Tag{Code: "named", Label: "new", Note: "ignored", Hits: 99}
+		require.NoError(t, repo.UpsertOnDuplicateKey(ctx, exec, m, "label"))
+
+		got := readTag(t, db, "named")
+		assert.Equal(t, 1, got.count)
+		assert.Equal(t, before.id, got.id, "the existing row is updated, not replaced")
+		assert.Equal(t, "new", got.label)
+		assert.Equal(t, "kept", got.note)
+		assert.Equal(t, int32(7), got.hits)
+		assert.Equal(t, before.id, m.ID, "m carries the existing row's ID")
+		assert.Equal(t, "kept", m.Note, "m is read back from the database")
+		assert.Equal(t, int32(7), m.Hits)
+	})
+
+	t.Run("with no columns updates every writable column but the primary key", func(t *testing.T) {
+		defer deleteTags(t, db, "all")
+		_, err := db.ExecContext(ctx, "INSERT INTO tags (code, label, note, hits) VALUES ('all', 'old', 'custom', 7)")
+		require.NoError(t, err)
+		before := readTag(t, db, "all")
+
+		// Note is left zero, so the insert leaves it out and VALUES(note) is its
+		// default, as with SQLBoiler's Upsert and boil.Infer().
+		m := &models.Tag{Code: "all", Label: "new", Hits: 8}
+		require.NoError(t, repo.UpsertOnDuplicateKey(ctx, exec, m))
+
+		got := readTag(t, db, "all")
+		assert.Equal(t, before.id, got.id)
+		assert.Equal(t, "new", got.label)
+		assert.Equal(t, "none", got.note)
+		assert.Equal(t, int32(8), got.hits)
+		assert.Equal(t, before.id, m.ID)
+	})
+
+	t.Run("an update that changes nothing still reads the row back", func(t *testing.T) {
+		defer deleteTags(t, db, "same")
+		_, err := db.ExecContext(ctx, "INSERT INTO tags (code, label) VALUES ('same', 'same')")
+		require.NoError(t, err)
+		before := readTag(t, db, "same")
+
+		m := &models.Tag{Code: "same", Label: "same"}
+		require.NoError(t, repo.UpsertOnDuplicateKey(ctx, exec, m, "label"))
+		assert.Equal(t, before.id, m.ID)
+		assert.Equal(t, "same", m.Label)
+	})
+
+	t.Run("sends one statement that also reports the updated row's ID", func(t *testing.T) {
+		defer deleteTags(t, db, "sql")
+		rec := &recordingExec{Executor: exec}
+		require.NoError(t, repo.UpsertOnDuplicateKey(ctx, rec, &models.Tag{Code: "sql", Label: "x"}, "label"))
+
+		require.Len(t, rec.queries, 2, "the upsert, then the read back")
+		upsert := strings.Join(strings.Fields(rec.queries[0]), " ")
+		assert.Contains(t, upsert, "ON DUPLICATE KEY UPDATE `label` = VALUES(`label`), `id` = LAST_INSERT_ID(`id`)")
+		assert.True(t, strings.HasPrefix(strings.TrimSpace(rec.queries[1]), "SELECT"), rec.queries[1])
+	})
+
+	t.Run("concurrent upserts of one key leave one row and no error", func(t *testing.T) {
+		defer deleteTags(t, db, "race")
+		const workers = 16
+		var wg sync.WaitGroup
+		errs := make([]error, workers)
+		for i := range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				errs[i] = repo.UpsertOnDuplicateKey(ctx, exec, &models.Tag{Code: "race", Label: "w"}, "label")
+			}()
+		}
+		wg.Wait()
+		for i, err := range errs {
+			assert.NoError(t, err, "worker %d", i)
+		}
+		assert.Equal(t, 1, readTag(t, db, "race").count)
+	})
+
+	t.Run("an unknown update column is an error and changes nothing", func(t *testing.T) {
+		defer deleteTags(t, db, "bad")
+		_, err := db.ExecContext(ctx, "INSERT INTO tags (code, label) VALUES ('bad', 'old')")
+		require.NoError(t, err)
+
+		err = repo.UpsertOnDuplicateKey(ctx, exec, &models.Tag{Code: "bad", Label: "new"}, "no_such_column")
+		require.Error(t, err)
+		assert.Equal(t, "old", readTag(t, db, "bad").label)
+	})
+}
+
+func TestSetterColumns(t *testing.T) {
+	assert.Equal(t,
+		[]string{"id", "code", "label", "note", "hits", "created_at", "updated_at"},
+		setterColumns[*models.TagSetter]())
+}
