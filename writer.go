@@ -5,7 +5,9 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"math"
 	"reflect"
+	"strconv"
 	"time"
 
 	"github.com/gigawattio/metaflector"
@@ -21,8 +23,9 @@ import (
 
 // Use TableWrapper to wrap Bob ORM tables and provide generic operations without reflection
 
-// BaseWriter provides common write operations for Bob ORM repositories
-type BaseWriter[T BaseModel[TSet], S ~[]T, TSet BaseSetter[T]] interface {
+// BaseWriterOf provides common write operations for Bob ORM repositories whose
+// primary key has the Go type ID.
+type BaseWriterOf[T BaseModel[TSet], S ~[]T, TSet BaseSetter[T], ID IDType] interface {
 	// Create inserts a new record
 	Create(context.Context, bob.Executor, T) error
 	// Update updates an existing record
@@ -32,19 +35,22 @@ type BaseWriter[T BaseModel[TSet], S ~[]T, TSet BaseSetter[T]] interface {
 	// UpsertLegacy uses Create or Update based on ID
 	UpsertLegacy(context.Context, bob.Executor, T) error
 	// Delete removes a record by ID
-	Delete(context.Context, bob.Executor, int) error
+	Delete(context.Context, bob.Executor, ID) error
 }
+
+// BaseWriter is BaseWriterOf with int IDs.
+type BaseWriter[T BaseModel[TSet], S ~[]T, TSet BaseSetter[T]] = BaseWriterOf[T, S, TSet, int]
 
 // baseWriter implements write operations using Bob ORM tables
 // T must be a Bob ORM model (implements BaseModel[TSet])
 // With generics constraints T BaseModel[TSet] and TSet BaseSetter[T],
 // we can directly call T.Update(ctx, exec, TSet) without type assertion!
-type baseWriter[T BaseModel[TSet], S ~[]T, TSet BaseSetter[T], C bob.Expression] struct {
+type baseWriter[T BaseModel[TSet], S ~[]T, TSet BaseSetter[T], C bob.Expression, ID IDType] struct {
 	db       *sql.DB
 	table    *mysql.Table[T, S, TSet, C] // Bob ORM table with proper Setter constraint
 	idColumn IDColumn
-	reader   BaseReader[T, S, T] // For finding records before update/delete
-	infos    any                 // dbinfo table info for accessing column defaults
+	reader   BaseReaderOf[T, S, T, ID] // For finding records before update/delete
+	infos    any                       // dbinfo table info for accessing column defaults
 }
 
 // NewBaseWriter creates a new base writer
@@ -55,7 +61,18 @@ func NewBaseWriter[T BaseModel[TSet], S ~[]T, TSet BaseSetter[T], C bob.Expressi
 	reader BaseReader[T, S, T],
 	infos any, // dbinfo table info (e.g., dbinfo.Users)
 ) BaseWriter[T, S, TSet] {
-	return &baseWriter[T, S, TSet, C]{
+	return NewBaseWriterOf[int](db, table, idColumn, reader, infos)
+}
+
+// NewBaseWriterOf is NewBaseWriter for a primary key of the Go type ID.
+func NewBaseWriterOf[ID IDType, T BaseModel[TSet], S ~[]T, TSet BaseSetter[T], C bob.Expression](
+	db *sql.DB,
+	table *mysql.Table[T, S, TSet, C],
+	idColumn IDColumn,
+	reader BaseReaderOf[T, S, T, ID],
+	infos any,
+) BaseWriterOf[T, S, TSet, ID] {
+	return &baseWriter[T, S, TSet, C, ID]{
 		db:       db,
 		table:    table,
 		idColumn: idColumn,
@@ -64,13 +81,67 @@ func NewBaseWriter[T BaseModel[TSet], S ~[]T, TSet BaseSetter[T], C bob.Expressi
 	}
 }
 
-// extractID extracts ID field from a model using reflection
-func extractID[T any](m T) (int, error) {
-	id, err := cast.ToIntE(metaflector.Get(m, "ID"))
-	if err != nil {
-		return 0, xerrors.Errorf("failed to convert ID to int: %w", err)
+// extractID reads the model's ID field and converts it to ID. It returns an
+// error when the field holds no integer or a value that ID cannot represent
+// (a negative number for an unsigned ID, or a number out of its range), so a
+// large uint64 is never wrapped into another row's ID.
+func extractID[ID IDType, T any](m T) (ID, error) {
+	return toID[ID](metaflector.Get(m, "ID"))
+}
+
+// toID converts the value of a model's ID field to ID, rejecting values that
+// ID cannot represent. It accepts integers of the kinds IDType allows (not
+// uintptr), strings parsed as cast.ToIntE parsed them, and pointers to these.
+// Floats and bools, which cast.ToIntE also converted, are errors. No value
+// (the model has no ID field) and a nil pointer give 0, which UpsertLegacy
+// reads as a new record, as before.
+func toID[ID IDType](v any) (ID, error) {
+	rv := reflect.ValueOf(v)
+	for rv.Kind() == reflect.Pointer {
+		if rv.IsNil() {
+			return 0, nil
+		}
+		rv = rv.Elem()
+	}
+	if !rv.IsValid() {
+		return 0, nil
 	}
 
+	switch rv.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return signedToID[ID](rv.Int())
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return unsignedToID[ID](rv.Uint())
+	case reflect.String:
+		// Parse as cast did (base prefixes, a decimal part), then check the range.
+		str := rv.String()
+		if x, err := cast.ToInt64E(str); err == nil {
+			return signedToID[ID](x)
+		}
+		// A plain decimal above math.MaxInt64, which only an unsigned ID holds.
+		// Smaller values keep cast's verdict ("08" is a bad octal number).
+		if x, err := strconv.ParseUint(str, 10, 64); err == nil && x > math.MaxInt64 {
+			return unsignedToID[ID](x)
+		}
+		return 0, xerrors.Errorf("ID %q is not an integer", str)
+	default:
+		return 0, xerrors.Errorf("ID has the non-integer type %T", v)
+	}
+}
+
+func signedToID[ID IDType](x int64) (ID, error) {
+	id := ID(x)
+	if int64(id) != x || (x < 0) != (id < 0) {
+		return 0, xerrors.Errorf("ID %d does not fit in %T", x, id)
+	}
+	return id, nil
+}
+
+func unsignedToID[ID IDType](x uint64) (ID, error) {
+	id := ID(x)
+	if id < 0 || uint64(id) != x {
+		return 0, xerrors.Errorf("ID %d does not fit in %T", x, id)
+	}
 	return id, nil
 }
 
@@ -298,7 +369,7 @@ func buildSetterForUpdate[T BaseModel[TSet], TSet BaseSetter[T]](model T) TSet {
 }
 
 // Create inserts a new record using generics without reflection or type assertions
-func (b *baseWriter[T, S, TSet, C]) Create(ctx context.Context, tx bob.Executor, m T) error {
+func (b *baseWriter[T, S, TSet, C, ID]) Create(ctx context.Context, tx bob.Executor, m T) error {
 	// Use generic setter builder following apirepo/base.go logic
 	setter := buildSetterForCreate[T, TSet](m, b.infos)
 
@@ -318,8 +389,8 @@ func (b *baseWriter[T, S, TSet, C]) Create(ctx context.Context, tx bob.Executor,
 }
 
 // Update updates an existing record using generics without reflection or type assertions
-func (b *baseWriter[T, S, TSet, C]) Update(ctx context.Context, tx bob.Executor, m T) error {
-	id, err := extractID(m)
+func (b *baseWriter[T, S, TSet, C, ID]) Update(ctx context.Context, tx bob.Executor, m T) error {
+	id, err := extractID[ID](m)
 	if err != nil {
 		return xerrors.Errorf("Update extract ID: %w", err)
 	}
@@ -360,13 +431,16 @@ func (b *baseWriter[T, S, TSet, C]) Update(ctx context.Context, tx bob.Executor,
 }
 
 // Upsert inserts or updates a record
-func (b *baseWriter[T, S, TSet, C]) Upsert(ctx context.Context, tx bob.Executor, m T) error {
+func (b *baseWriter[T, S, TSet, C, ID]) Upsert(ctx context.Context, tx bob.Executor, m T) error {
 	return b.UpsertLegacy(ctx, tx, m)
 }
 
 // UpsertLegacy uses Create or Update based on ID
-func (b *baseWriter[T, S, TSet, C]) UpsertLegacy(ctx context.Context, tx bob.Executor, m T) error {
-	id, _ := extractID(m) // Ignore error, treat as 0 if no ID
+func (b *baseWriter[T, S, TSet, C, ID]) UpsertLegacy(ctx context.Context, tx bob.Executor, m T) error {
+	id, err := extractID[ID](m)
+	if err != nil {
+		return xerrors.Errorf("UpsertLegacy extract ID: %w", err)
+	}
 	if id == 0 {
 		return b.Create(ctx, tx, m)
 	}
@@ -385,7 +459,7 @@ func (b *baseWriter[T, S, TSet, C]) UpsertLegacy(ctx context.Context, tx bob.Exe
 }
 
 // Delete removes a record by ID using generics without reflection or type assertions
-func (b *baseWriter[T, S, TSet, C]) Delete(ctx context.Context, tx bob.Executor, id int) error {
+func (b *baseWriter[T, S, TSet, C, ID]) Delete(ctx context.Context, tx bob.Executor, id ID) error {
 	// Use the table's Delete method directly (no reflection, no type assertion)
 	_, err := b.table.Delete(dm.Where(b.idColumn.EQ(mysql.Arg(id)))).Exec(ctx, tx)
 	if err != nil {

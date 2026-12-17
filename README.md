@@ -72,6 +72,21 @@ func newUserRepo(in newUserRepoIn) UserRepo {
 }
 ```
 
+## Primary keys other than int
+
+`BaseRepo`, `BaseReader` and `BaseWriter` take `int` IDs. For a primary key of another integer type, use `BaseRepoOf`, `BaseReaderOf` and `BaseWriterOf`, built with `NewBaseRepoOf`, `NewBaseReaderOf` and `NewBaseWriterOf`. Give the ID type first; the rest is inferred. bob generates `types.Uint64` for `BIGINT UNSIGNED`:
+
+```go
+var users bobby.BaseRepoOf[*models.User, models.UserSlice, *models.UserSetter, types.Uint64] =
+	bobby.NewBaseRepoOf[types.Uint64](db, models.Users, models.Users.Columns.ID, scan.StructMapper[*models.User](), dbinfo.Users)
+
+u, err := users.Find(ctx, exec, types.Uint64(18446744073709551615))
+```
+
+`Update` and `UpsertLegacy` read the model's `ID` field and return an error when its value does not fit the ID type (for example a `uint64` above `math.MaxInt64` in an `int` repository) instead of wrapping it into another number.
+
+For a table with an `AUTO_INCREMENT` key, bob v0.51.0 reads an inserted row back by `LastInsertId()`, an `int64`, so `Create` fails with `sql.ErrNoRows` when the new row's ID is above `math.MaxInt64` (the row is inserted). Reading, updating and deleting such rows work.
+
 ## License
 
 MIT License - see [LICENSE](LICENSE) file for details
