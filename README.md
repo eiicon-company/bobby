@@ -74,7 +74,7 @@ func newUserRepo(in newUserRepoIn) UserRepo {
 
 ## Primary keys other than int
 
-`BaseRepo`, `BaseReader` and `BaseWriter` take and return `int` IDs. For a primary key of another integer type, use `BaseRepoOf`, `BaseReaderOf` and `BaseWriterOf`, built with `NewBaseRepoOf`, `NewBaseReaderOf` and `NewBaseWriterOf`. Give the ID type first; the rest is inferred. bob generates `types.Uint64` for `BIGINT UNSIGNED`:
+`BaseRepo`, `BaseReader` and `BaseWriter` take `int` IDs. For a primary key of another integer type, use `BaseRepoOf`, `BaseReaderOf` and `BaseWriterOf`, built with `NewBaseRepoOf`, `NewBaseReaderOf` and `NewBaseWriterOf`. Give the ID type first; the rest is inferred. bob generates `types.Uint64` for `BIGINT UNSIGNED`:
 
 ```go
 var users bobby.BaseRepoOf[*models.User, models.UserSlice, *models.UserSetter, types.Uint64] =

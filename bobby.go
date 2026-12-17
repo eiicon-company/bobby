@@ -34,8 +34,8 @@ type IDColumn interface {
 	String() string
 }
 
-// IDType is the Go type of a primary key column. bob generates uint64 for
-// BIGINT UNSIGNED, int32 for INT, and so on.
+// IDType is the Go type of a primary key column. bob generates types.Uint64
+// (based on uint64) for BIGINT UNSIGNED, int32 for INT, and so on.
 type IDType interface {
 	~int | ~int8 | ~int16 | ~int32 | ~int64 | ~uint | ~uint8 | ~uint16 | ~uint32 | ~uint64
 }

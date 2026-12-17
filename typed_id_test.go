@@ -90,6 +90,9 @@ func TestToID(t *testing.T) {
 		_, err = toID[int]("abc")
 		assert.Error(t, err)
 
+		_, err = toID[uint64]("++7")
+		assert.Error(t, err, "cast.ToIntE rejected it, so it must not become 7")
+
 		_, err = toID[uint64]("-1")
 		assert.Error(t, err)
 

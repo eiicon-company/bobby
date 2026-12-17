@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"fmt"
 	"reflect"
+	"strconv"
 	"time"
 
 	"github.com/gigawattio/metaflector"
@@ -116,7 +117,8 @@ func toID[ID IDType](v any) (ID, error) {
 		if x, err := cast.ToInt64E(str); err == nil {
 			return signedToID[ID](x)
 		}
-		if x, err := cast.ToUint64E(str); err == nil {
+		// A plain decimal above math.MaxInt64, which only an unsigned ID holds.
+		if x, err := strconv.ParseUint(str, 10, 64); err == nil {
 			return unsignedToID[ID](x)
 		}
 		return 0, xerrors.Errorf("ID %q is not an integer", str)
