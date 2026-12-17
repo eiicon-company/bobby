@@ -6,7 +6,6 @@ import (
 	"database/sql"
 	"fmt"
 	"reflect"
-	"strconv"
 	"time"
 
 	"github.com/gigawattio/metaflector"
@@ -89,10 +88,11 @@ func extractID[ID IDType, T any](m T) (ID, error) {
 }
 
 // toID converts the value of a model's ID field to ID, rejecting values that
-// ID cannot represent. It accepts the inputs the earlier cast.ToIntE did:
-// any integer type, a decimal string, and pointers to them. No value (the
-// model has no ID field) and a nil pointer give 0, which UpsertLegacy reads
-// as a new record, as before.
+// ID cannot represent. It accepts integers of the kinds IDType allows (not
+// uintptr), strings parsed as cast.ToIntE parsed them, and pointers to these.
+// Floats and bools, which cast.ToIntE also converted, are errors. No value
+// (the model has no ID field) and a nil pointer give 0, which UpsertLegacy
+// reads as a new record, as before.
 func toID[ID IDType](v any) (ID, error) {
 	rv := reflect.ValueOf(v)
 	for rv.Kind() == reflect.Pointer {
@@ -111,14 +111,15 @@ func toID[ID IDType](v any) (ID, error) {
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
 		return unsignedToID[ID](rv.Uint())
 	case reflect.String:
+		// Parse as cast did (base prefixes, a decimal part), then check the range.
 		str := rv.String()
-		if x, err := strconv.ParseInt(str, 10, 64); err == nil {
+		if x, err := cast.ToInt64E(str); err == nil {
 			return signedToID[ID](x)
 		}
-		if x, err := strconv.ParseUint(str, 10, 64); err == nil {
+		if x, err := cast.ToUint64E(str); err == nil {
 			return unsignedToID[ID](x)
 		}
-		return 0, xerrors.Errorf("ID %q is not a decimal integer", str)
+		return 0, xerrors.Errorf("ID %q is not an integer", str)
 	default:
 		return 0, xerrors.Errorf("ID has the non-integer type %T", v)
 	}

@@ -7,6 +7,7 @@ import (
 	"math"
 	"testing"
 
+	"github.com/spf13/cast"
 	"github.com/stephenafamo/bob"
 	"github.com/stephenafamo/bob/types"
 	"github.com/stephenafamo/scan"
@@ -43,10 +44,14 @@ func TestToID(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, 1, fromPtrPtr)
 
-		// Decimal strings, which the earlier cast.ToIntE accepted.
-		fromString, err := toID[int]("42")
-		require.NoError(t, err)
-		assert.Equal(t, 42, fromString)
+		// Strings give what the earlier cast.ToIntE gave.
+		for _, str := range []string{"42", "010", "0x10", "1.0", "1.5", "", "+7", "-3"} {
+			want, err := cast.ToIntE(str)
+			require.NoError(t, err, str)
+			got, err := toID[int](str)
+			require.NoError(t, err, str)
+			assert.Equal(t, want, got, str)
+		}
 
 		fromBigString, err := toID[uint64]("18446744073709551615")
 		require.NoError(t, err)
@@ -79,16 +84,22 @@ func TestToID(t *testing.T) {
 		_, err = toID[uint32](uint64(math.MaxUint32 + 1))
 		assert.Error(t, err)
 
-		_, err = toID[int]("1.5")
+		_, err = toID[int]("18446744073709551615")
 		assert.Error(t, err)
 
-		_, err = toID[int]("18446744073709551615")
+		_, err = toID[int]("abc")
 		assert.Error(t, err)
 
 		_, err = toID[uint64]("-1")
 		assert.Error(t, err)
 
 		_, err = toID[int](1.0)
+		assert.Error(t, err)
+
+		_, err = toID[int](true)
+		assert.Error(t, err)
+
+		_, err = toID[uint64](uintptr(1))
 		assert.Error(t, err)
 	})
 }
