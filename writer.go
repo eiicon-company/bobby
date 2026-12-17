@@ -588,7 +588,13 @@ func keepCreatedAt[T any, TSet any](m T, setter TSet) {
 	if !isOptionalSet(modelField) {
 		return
 	}
-	if unwrapOptional(modelField).IsZero() {
+	v := unwrapOptional(modelField)
+	if t, ok := v.Interface().(time.Time); ok {
+		// time.Time's own IsZero also covers a zero time in another location.
+		if t.IsZero() {
+			return
+		}
+	} else if v.IsZero() {
 		return
 	}
 	callSetterMethod(setterField, modelField)

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stephenafamo/bob"
 	"github.com/stephenafamo/bob/types"
@@ -174,6 +175,13 @@ func TestUpsertOnDuplicateKey(t *testing.T) {
 		cols := []string{"keep", "these"}
 		require.NoError(t, repo.UpsertOnDuplicateKey(ctx, exec, &models.Tag{Code: "spare", Label: "x"}, cols[:0]...))
 		assert.Equal(t, []string{"keep", "these"}, cols)
+	})
+
+	t.Run("a zero CreatedAt in another location leaves the default", func(t *testing.T) {
+		defer deleteTags(t, db, "zero-local")
+		m := &models.Tag{Code: "zero-local", Label: "x", CreatedAt: time.Time{}.In(time.FixedZone("X", 9*3600))}
+		require.NoError(t, repo.UpsertOnDuplicateKey(ctx, exec, m))
+		assert.False(t, m.CreatedAt.IsZero(), "created_at comes from the database default")
 	})
 
 	t.Run("a nil model is an error", func(t *testing.T) {
