@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"fmt"
 	"reflect"
+	"strconv"
 	"time"
 
 	"github.com/gigawattio/metaflector"
@@ -87,12 +88,14 @@ func extractID[ID IDType, T any](m T) (ID, error) {
 	return toID[ID](metaflector.Get(m, "ID"))
 }
 
-// toID converts an integer of any Go integer type to ID, rejecting values
-// that ID cannot represent. No value (the model has no ID field) and a nil
-// pointer give 0, which UpsertLegacy reads as a new record, as before.
+// toID converts the value of a model's ID field to ID, rejecting values that
+// ID cannot represent. It accepts the inputs the earlier cast.ToIntE did:
+// any integer type, a decimal string, and pointers to them. No value (the
+// model has no ID field) and a nil pointer give 0, which UpsertLegacy reads
+// as a new record, as before.
 func toID[ID IDType](v any) (ID, error) {
 	rv := reflect.ValueOf(v)
-	if rv.Kind() == reflect.Pointer {
+	for rv.Kind() == reflect.Pointer {
 		if rv.IsNil() {
 			return 0, nil
 		}
@@ -102,24 +105,38 @@ func toID[ID IDType](v any) (ID, error) {
 		return 0, nil
 	}
 
-	var id ID
 	switch rv.Kind() {
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		x := rv.Int()
-		id = ID(x)
-		if int64(id) != x || (x < 0) != (id < 0) {
-			return 0, xerrors.Errorf("ID %d does not fit in %T", x, id)
+		return signedToID[ID](rv.Int())
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return unsignedToID[ID](rv.Uint())
+	case reflect.String:
+		str := rv.String()
+		if x, err := strconv.ParseInt(str, 10, 64); err == nil {
+			return signedToID[ID](x)
 		}
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
-		x := rv.Uint()
-		id = ID(x)
-		if id < 0 || uint64(id) != x {
-			return 0, xerrors.Errorf("ID %d does not fit in %T", x, id)
+		if x, err := strconv.ParseUint(str, 10, 64); err == nil {
+			return unsignedToID[ID](x)
 		}
+		return 0, xerrors.Errorf("ID %q is not a decimal integer", str)
 	default:
 		return 0, xerrors.Errorf("ID has the non-integer type %T", v)
 	}
+}
 
+func signedToID[ID IDType](x int64) (ID, error) {
+	id := ID(x)
+	if int64(id) != x || (x < 0) != (id < 0) {
+		return 0, xerrors.Errorf("ID %d does not fit in %T", x, id)
+	}
+	return id, nil
+}
+
+func unsignedToID[ID IDType](x uint64) (ID, error) {
+	id := ID(x)
+	if id < 0 || uint64(id) != x {
+		return 0, xerrors.Errorf("ID %d does not fit in %T", x, id)
+	}
 	return id, nil
 }
 

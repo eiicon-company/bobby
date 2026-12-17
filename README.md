@@ -85,6 +85,8 @@ u, err := users.Find(ctx, exec, types.Uint64(18446744073709551615))
 
 `Update` and `UpsertLegacy` read the model's `ID` field and return an error when its value does not fit the ID type (for example a `uint64` above `math.MaxInt64` in an `int` repository) instead of wrapping it into another number.
 
+bob v0.51.0 reads an inserted row back by `LastInsertId()`, an `int64`, so `Create` fails with `sql.ErrNoRows` for a row whose ID is above `math.MaxInt64` (the row is inserted). Reading, updating and deleting such rows work.
+
 ## License
 
 MIT License - see [LICENSE](LICENSE) file for details

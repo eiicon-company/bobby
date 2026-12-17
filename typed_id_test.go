@@ -37,6 +37,20 @@ func TestToID(t *testing.T) {
 		fromPtr, err := toID[int](&one)
 		require.NoError(t, err)
 		assert.Equal(t, 1, fromPtr)
+
+		onePtr := &one
+		fromPtrPtr, err := toID[int](&onePtr)
+		require.NoError(t, err)
+		assert.Equal(t, 1, fromPtrPtr)
+
+		// Decimal strings, which the earlier cast.ToIntE accepted.
+		fromString, err := toID[int]("42")
+		require.NoError(t, err)
+		assert.Equal(t, 42, fromString)
+
+		fromBigString, err := toID[uint64]("18446744073709551615")
+		require.NoError(t, err)
+		assert.Equal(t, uint64(math.MaxUint64), fromBigString)
 	})
 
 	t.Run("no value and a nil pointer give zero", func(t *testing.T) {
@@ -65,7 +79,16 @@ func TestToID(t *testing.T) {
 		_, err = toID[uint32](uint64(math.MaxUint32 + 1))
 		assert.Error(t, err)
 
-		_, err = toID[int]("1")
+		_, err = toID[int]("1.5")
+		assert.Error(t, err)
+
+		_, err = toID[int]("18446744073709551615")
+		assert.Error(t, err)
+
+		_, err = toID[uint64]("-1")
+		assert.Error(t, err)
+
+		_, err = toID[int](1.0)
 		assert.Error(t, err)
 	})
 }
