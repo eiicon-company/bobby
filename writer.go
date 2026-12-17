@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gigawattio/metaflector"
@@ -15,6 +17,8 @@ import (
 	"github.com/stephenafamo/bob"
 	"github.com/stephenafamo/bob/dialect/mysql"
 	"github.com/stephenafamo/bob/dialect/mysql/dm"
+	"github.com/stephenafamo/bob/dialect/mysql/im"
+	"github.com/stephenafamo/bob/dialect/mysql/sm"
 	"github.com/volatiletech/strmangle"
 	"golang.org/x/xerrors"
 
@@ -34,6 +38,9 @@ type BaseWriterOf[T BaseModel[TSet], S ~[]T, TSet BaseSetter[T], ID IDType] inte
 	Upsert(context.Context, bob.Executor, T) error
 	// UpsertLegacy uses Create or Update based on ID
 	UpsertLegacy(context.Context, bob.Executor, T) error
+	// UpsertOnDuplicateKey inserts the record, or updates the row whose
+	// primary or unique key it collides with, in one statement
+	UpsertOnDuplicateKey(ctx context.Context, exec bob.Executor, m T, updateColumns ...string) error
 	// Delete removes a record by ID
 	Delete(context.Context, bob.Executor, ID) error
 }
@@ -456,6 +463,158 @@ func (b *baseWriter[T, S, TSet, C, ID]) UpsertLegacy(ctx context.Context, tx bob
 	}
 
 	return b.Create(ctx, tx, m)
+}
+
+// UpsertOnDuplicateKey runs INSERT ... ON DUPLICATE KEY UPDATE, so a
+// concurrent insert of the same unique key updates the existing row instead
+// of failing, which UpsertLegacy's read-then-write cannot promise. The write
+// is one statement; reading the row back is a second one.
+//
+// It inserts the columns Create would, plus CreatedAt when m has one, so a
+// re-saved model keeps it as with SQLBoiler. When the insert collides with
+// the primary key or a unique key, it sets each of updateColumns to the value
+// the insert would have written (VALUES(col); a column the insert left out
+// gets its default). With no updateColumns it sets every column the setter
+// can write except the primary key, as SQLBoiler's Upsert does with
+// boil.Infer(). updateColumns must be columns the setter can write.
+//
+// It then reads the inserted or updated row back into m with a locking read,
+// so a transaction sees the latest row, preserving m's R field.
+//
+// The table needs a single-column AUTO_INCREMENT primary key with positive
+// IDs, which is checked from the model's db tags before any SQL: the
+// statement also sets pk = LAST_INSERT_ID(pk), so the driver reports the ID
+// of an updated row as well as of an inserted one, and MySQL allows no other
+// AUTO_INCREMENT column that could report a different number.
+func (b *baseWriter[T, S, TSet, C, ID]) UpsertOnDuplicateKey(ctx context.Context, tx bob.Executor, m T, updateColumns ...string) error {
+	if reflect.ValueOf(m).IsNil() {
+		return xerrors.New("UpsertOnDuplicateKey: nil model")
+	}
+	pks := b.table.PrimaryKey().Names()
+	if len(pks) != 1 {
+		return xerrors.Errorf("UpsertOnDuplicateKey needs a single-column primary key, got %v", pks)
+	}
+	pk := pks[0]
+	if !isAutoIncrementPK[T](pk) {
+		return xerrors.Errorf("UpsertOnDuplicateKey needs an AUTO_INCREMENT primary key, %q is not one", pk)
+	}
+
+	writable := setterColumns[TSet]()
+	if len(updateColumns) == 0 {
+		// A new slice, so an empty caller slice with spare capacity is not written.
+		updateColumns = make([]string, 0, len(writable))
+		for _, col := range writable {
+			if col != pk {
+				updateColumns = append(updateColumns, col)
+			}
+		}
+	}
+	if len(updateColumns) == 0 {
+		return xerrors.New("UpsertOnDuplicateKey: no column to update")
+	}
+	for _, col := range updateColumns {
+		if !slices.Contains(writable, col) {
+			return xerrors.Errorf("UpsertOnDuplicateKey: %q is not a column the setter writes", col)
+		}
+	}
+
+	setter := buildSetterForCreate[T, TSet](m, b.infos)
+	keepCreatedAt(m, setter)
+
+	quotedPK := "`" + strings.ReplaceAll(pk, "`", "``") + "`"
+	res, err := bob.Exec(ctx, tx, b.table.Insert(setter, im.OnDuplicateKeyUpdate(
+		im.UpdateWithValues(updateColumns...),
+		im.UpdateCol(pk).To(mysql.Raw("LAST_INSERT_ID("+quotedPK+")")),
+	)))
+	if err != nil {
+		return xerrors.Errorf("UpsertOnDuplicateKey execute: %w", err)
+	}
+
+	id, err := upsertedID[ID](res)
+	if err != nil {
+		return xerrors.Errorf("UpsertOnDuplicateKey: %w", err)
+	}
+
+	saved, err := b.reader.Find(ctx, tx, id, sm.ForUpdate())
+	if err != nil {
+		return xerrors.Errorf("UpsertOnDuplicateKey reload id=%d: %w", id, err)
+	}
+	copyWithPreservedR(m, saved)
+	return nil
+}
+
+// upsertedID returns the ID of the row an upsert wrote, from the driver's
+// last insert ID. The driver returns an int64, so an unsigned ID above
+// math.MaxInt64 comes back negative and is turned back.
+func upsertedID[ID IDType](res sql.Result) (ID, error) {
+	lastID, err := res.LastInsertId()
+	if err != nil {
+		return 0, xerrors.Errorf("last insert id: %w", err)
+	}
+	switch {
+	case lastID < 0:
+		return unsignedToID[ID](uint64(lastID))
+	case lastID > 0:
+		return signedToID[ID](lastID)
+	default:
+		return 0, xerrors.New("the database reported no ID")
+	}
+}
+
+// isAutoIncrementPK reports whether the model has a field whose db tag names
+// col as an AUTO_INCREMENT primary key, as bob generates (db:"id,pk,autoincr").
+func isAutoIncrementPK[T any](col string) bool {
+	t := reflect.TypeFor[T]()
+	if t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	for i := 0; i < t.NumField(); i++ {
+		parts := strings.Split(t.Field(i).Tag.Get("db"), ",")
+		if parts[0] == col && slices.Contains(parts[1:], "pk") && slices.Contains(parts[1:], "autoincr") {
+			return true
+		}
+	}
+	return false
+}
+
+// keepCreatedAt sets the setter's CreatedAt from the model when the model has
+// a non-zero one, of any type; Create leaves CreatedAt to the database default.
+func keepCreatedAt[T any, TSet any](m T, setter TSet) {
+	modelField := reflect.ValueOf(m).Elem().FieldByName("CreatedAt")
+	setterField := reflect.ValueOf(setter).Elem().FieldByName("CreatedAt")
+	if !modelField.IsValid() || !setterField.IsValid() {
+		return
+	}
+	if !isOptionalSet(modelField) {
+		return
+	}
+	v := unwrapOptional(modelField)
+	if t, ok := v.Interface().(time.Time); ok {
+		// time.Time's own IsZero also covers a zero time in another location.
+		if t.IsZero() {
+			return
+		}
+	} else if v.IsZero() {
+		return
+	}
+	callSetterMethod(setterField, modelField)
+}
+
+// setterColumns returns the columns a bob setter can write, from its db tags.
+// bob leaves generated columns out of the setter.
+func setterColumns[TSet any]() []string {
+	t := reflect.TypeFor[TSet]()
+	if t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	cols := make([]string, 0, t.NumField())
+	for i := 0; i < t.NumField(); i++ {
+		name, _, _ := strings.Cut(t.Field(i).Tag.Get("db"), ",")
+		if name != "" && name != "-" {
+			cols = append(cols, name)
+		}
+	}
+	return cols
 }
 
 // Delete removes a record by ID using generics without reflection or type assertions
