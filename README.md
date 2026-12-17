@@ -92,11 +92,11 @@ For a table with an `AUTO_INCREMENT` key, bob v0.51.0 reads an inserted row back
 `Upsert` (and `UpsertLegacy`) reads the row by ID, then calls `Create` or `Update`, so two concurrent calls for the same unique key can both try to insert. `UpsertOnDuplicateKey` runs `INSERT ... ON DUPLICATE KEY UPDATE` instead:
 
 ```go
-// Insert the link, or update external_event_id and updated_at of the row that has the same unique key.
-err := links.UpsertOnDuplicateKey(ctx, exec, link, "external_event_id", "updated_at")
+// Insert the tag, or update label and updated_at of the row with the same unique code.
+err := tags.UpsertOnDuplicateKey(ctx, exec, &models.Tag{Code: "go", Label: "Go"}, "label", "updated_at")
 
 // With no columns it updates every writable column except the primary key.
-err = fees.UpsertOnDuplicateKey(ctx, exec, fee)
+err = tags.UpsertOnDuplicateKey(ctx, exec, tag)
 ```
 
 Each named column gets the value the insert would have written (`VALUES(col)`); a column the insert leaves out (a zero value with a database default) gets its default. The row is then read back into the model. The table needs a single-column integer primary key.
