@@ -137,3 +137,10 @@ INSERT INTO `organizations` (`id`, `identifier`, `role`, `is_authed`) VALUES
 (518, 'test-org-518', 'RL_1', 1),
 (519, 'test-org-519', 'RL_1', 1),
 (520, 'test-org-520', 'RL_1', 1);
+
+-- A BIGINT UNSIGNED primary key, for repositories whose ID is uint64.
+CREATE TABLE `counters` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+  `name` varchar(255) NOT NULL DEFAULT '',
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;

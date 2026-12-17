@@ -34,6 +34,12 @@ type IDColumn interface {
 	String() string
 }
 
+// IDType is the Go type of a primary key column. bob generates uint64 for
+// BIGINT UNSIGNED, int32 for INT, and so on.
+type IDType interface {
+	~int | ~int8 | ~int16 | ~int32 | ~int64 | ~uint | ~uint8 | ~uint16 | ~uint32 | ~uint64
+}
+
 // BaseSetter is a type alias for Bob ORM Setter with generic type constraints
 type BaseSetter[T any] = orm.Setter[T, *dialect.InsertQuery, *dialect.UpdateQuery]
 
@@ -52,16 +58,20 @@ type BaseGenerator[S any] struct {
 	Err  error // Error if any occurred during generation
 }
 
-// BaseRepo combines read and write operations for Bob ORM repositories
-type BaseRepo[T BaseModel[TSet], S ~[]T, TSet BaseSetter[T]] interface {
-	BaseReader[T, S, T]
-	BaseWriter[T, S, TSet]
+// BaseRepoOf combines read and write operations for Bob ORM repositories whose
+// primary key has the Go type ID.
+type BaseRepoOf[T BaseModel[TSet], S ~[]T, TSet BaseSetter[T], ID IDType] interface {
+	BaseReaderOf[T, S, T, ID]
+	BaseWriterOf[T, S, TSet, ID]
 }
 
+// BaseRepo is BaseRepoOf with int IDs.
+type BaseRepo[T BaseModel[TSet], S ~[]T, TSet BaseSetter[T]] = BaseRepoOf[T, S, TSet, int]
+
 // baseRepo is the concrete implementation combining reader and writer
-type baseRepo[T BaseModel[TSet], S ~[]T, TSet BaseSetter[T], C bob.Expression] struct {
-	*baseReader[T, S]
-	*baseWriter[T, S, TSet, C]
+type baseRepo[T BaseModel[TSet], S ~[]T, TSet BaseSetter[T], C bob.Expression, ID IDType] struct {
+	*baseReader[T, S, ID]
+	*baseWriter[T, S, TSet, C, ID]
 }
 
 // NewBaseRepo creates a new base repository with both read and write capabilities
@@ -74,13 +84,25 @@ func NewBaseRepo[T BaseModel[TSet], S ~[]T, TSet BaseSetter[T], C bob.Expression
 	mapper scan.Mapper[T], // Bob ORM generated mapper (e.g., models.BannerMapper())
 	infos any, // dbinfo table info (e.g., dbinfo.Banners)
 ) BaseRepo[T, S, TSet] {
+	return NewBaseRepoOf[int](db, table, idColumn, mapper, infos)
+}
+
+// NewBaseRepoOf is NewBaseRepo for a primary key of the Go type ID, e.g.
+// NewBaseRepoOf[uint64](db, models.Users, models.Users.Columns.ID, mapper, dbinfo.Users).
+func NewBaseRepoOf[ID IDType, T BaseModel[TSet], S ~[]T, TSet BaseSetter[T], C bob.Expression](
+	db *sql.DB,
+	table *mysql.Table[T, S, TSet, C],
+	idColumn IDColumn,
+	mapper scan.Mapper[T],
+	infos any,
+) BaseRepoOf[T, S, TSet, ID] {
 	// Create reader first
 	tableQuerier, ok := any(table).(TableQuerier[T, S])
 	if !ok {
 		panic("table does not implement TableQuerier interface")
 	}
 
-	reader := &baseReader[T, S]{
+	reader := &baseReader[T, S, ID]{
 		db:       db,
 		table:    tableQuerier,
 		idColumn: idColumn,
@@ -88,7 +110,7 @@ func NewBaseRepo[T BaseModel[TSet], S ~[]T, TSet BaseSetter[T], C bob.Expression
 	}
 
 	// Create writer with reader reference
-	writer := &baseWriter[T, S, TSet, C]{
+	writer := &baseWriter[T, S, TSet, C, ID]{
 		db:       db,
 		table:    table,
 		idColumn: idColumn,
@@ -96,7 +118,7 @@ func NewBaseRepo[T BaseModel[TSet], S ~[]T, TSet BaseSetter[T], C bob.Expression
 		infos:    infos,
 	}
 
-	return &baseRepo[T, S, TSet, C]{
+	return &baseRepo[T, S, TSet, C, ID]{
 		baseReader: reader,
 		baseWriter: writer,
 	}

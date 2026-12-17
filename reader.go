@@ -21,17 +21,18 @@ type TableQuerier[T any, S ~[]T] interface {
 	Query(...SelMod) *mysql.ViewQuery[T, S]
 }
 
-// BaseReader provides common read operations for Bob ORM repositories
-type BaseReader[M any, S ~[]T, T any] interface {
+// BaseReaderOf provides common read operations for Bob ORM repositories whose
+// primary key has the Go type ID.
+type BaseReaderOf[M any, S ~[]T, T any, ID IDType] interface {
 	// Connection
 	Conn() *sql.DB
 
 	// Find retrieves a single record by ID
-	Find(context.Context, bob.Executor, int, ...SelMod) (T, error)
+	Find(context.Context, bob.Executor, ID, ...SelMod) (T, error)
 	// FindBy retrieves a single record by conditions
 	FindBy(context.Context, bob.Executor, []SelMod, ...SelMod) (T, error)
 	// FindPreload retrieves a single record with eager loading [DEPRECATED] use Find instead.
-	FindPreload(context.Context, bob.Executor, int, ...SelMod) (T, error)
+	FindPreload(context.Context, bob.Executor, ID, ...SelMod) (T, error)
 	// FirstBy picks the first row up
 	FirstBy(context.Context, bob.Executor, []SelMod, ...SelMod) (T, error)
 	// LastBy picks the last row up
@@ -46,14 +47,14 @@ type BaseReader[M any, S ~[]T, T any] interface {
 	// SliceBy retrieves records by conditions without default ordering
 	SliceBy(context.Context, bob.Executor, []SelMod, ...SelMod) (S, error)
 	// ListByIDs retrieves records by IDs
-	ListByIDs(context.Context, bob.Executor, []int, ...SelMod) (S, error)
+	ListByIDs(context.Context, bob.Executor, []ID, ...SelMod) (S, error)
 	// ListPagerBy is pagination retriever with eager preloading
 	ListPagerBy(context.Context, bob.Executor, []SelMod, int, int, ...SelMod) (S, int, error)
 	// SlicePagerBy is pagination retriever without default ordering
 	SlicePagerBy(context.Context, bob.Executor, []SelMod, int, int, ...SelMod) (S, int, error)
 
 	// Exists checks if a record exists
-	Exists(context.Context, bob.Executor, int) (bool, error)
+	Exists(context.Context, bob.Executor, ID) (bool, error)
 
 	// Generator returns an iterator channel that streams large datasets efficiently
 	// Uses Bob ORM's Cursor for streaming with batching (1000 rows per batch)
@@ -62,8 +63,11 @@ type BaseReader[M any, S ~[]T, T any] interface {
 	Generator(context.Context, bob.Executor, []SelMod, ...SelMod) chan *BaseGenerator[S]
 }
 
+// BaseReader is BaseReaderOf with int IDs.
+type BaseReader[M any, S ~[]T, T any] = BaseReaderOf[M, S, T, int]
+
 // baseReader implements read operations using Bob ORM tables
-type baseReader[T any, S ~[]T] struct {
+type baseReader[T any, S ~[]T, ID IDType] struct {
 	db       *sql.DB
 	table    TableQuerier[T, S]
 	idColumn IDColumn
@@ -77,7 +81,17 @@ func NewBaseReader[T any, S ~[]T](
 	idColumn IDColumn,
 	mapper scan.Mapper[T],
 ) BaseReader[T, S, T] {
-	return &baseReader[T, S]{
+	return NewBaseReaderOf[int](db, table, idColumn, mapper)
+}
+
+// NewBaseReaderOf is NewBaseReader for a primary key of the Go type ID.
+func NewBaseReaderOf[ID IDType, T any, S ~[]T](
+	db *sql.DB,
+	table TableQuerier[T, S],
+	idColumn IDColumn,
+	mapper scan.Mapper[T],
+) BaseReaderOf[T, S, T, ID] {
+	return &baseReader[T, S, ID]{
 		db:       db,
 		table:    table,
 		idColumn: idColumn,
@@ -86,12 +100,12 @@ func NewBaseReader[T any, S ~[]T](
 }
 
 // Conn returns the database connection
-func (b *baseReader[T, S]) Conn() *sql.DB {
+func (b *baseReader[T, S, ID]) Conn() *sql.DB {
 	return b.db
 }
 
 // Find retrieves a single record by ID
-func (b *baseReader[T, S]) Find(ctx context.Context, tx bob.Executor, id int, loads ...SelMod) (T, error) {
+func (b *baseReader[T, S, ID]) Find(ctx context.Context, tx bob.Executor, id ID, loads ...SelMod) (T, error) {
 	var zero T
 	span := sentry.StartSpan(ctx, fmt.Sprintf("db.repo.base.%T.Find", zero))
 	ctx = span.Context()
@@ -121,7 +135,7 @@ var limitOne = bob.ModFunc[*dialect.SelectQuery](func(q *dialect.SelectQuery) {
 })
 
 // FindBy retrieves a single record by conditions
-func (b *baseReader[T, S]) FindBy(ctx context.Context, tx bob.Executor, where []SelMod, loads ...SelMod) (T, error) {
+func (b *baseReader[T, S, ID]) FindBy(ctx context.Context, tx bob.Executor, where []SelMod, loads ...SelMod) (T, error) {
 	var zero T
 	span := sentry.StartSpan(ctx, fmt.Sprintf("db.repo.base.%T.FindBy", zero))
 	ctx = span.Context()
@@ -139,7 +153,7 @@ func (b *baseReader[T, S]) FindBy(ctx context.Context, tx bob.Executor, where []
 }
 
 // FindPreload retrieves a single record with eager loading. [DEPRECATED] use Find instead.
-func (b *baseReader[T, S]) FindPreload(ctx context.Context, tx bob.Executor, id int, loads ...SelMod) (T, error) {
+func (b *baseReader[T, S, ID]) FindPreload(ctx context.Context, tx bob.Executor, id ID, loads ...SelMod) (T, error) {
 	var zero T
 	span := sentry.StartSpan(ctx, fmt.Sprintf("db.repo.base.%T.FindPreload", zero))
 	ctx = span.Context()
@@ -149,7 +163,7 @@ func (b *baseReader[T, S]) FindPreload(ctx context.Context, tx bob.Executor, id 
 }
 
 // FirstBy picks the first row up
-func (b *baseReader[T, S]) FirstBy(ctx context.Context, tx bob.Executor, where []SelMod, loads ...SelMod) (T, error) {
+func (b *baseReader[T, S, ID]) FirstBy(ctx context.Context, tx bob.Executor, where []SelMod, loads ...SelMod) (T, error) {
 	var zero T
 	span := sentry.StartSpan(ctx, fmt.Sprintf("db.repo.base.%T.FirstBy", zero))
 	ctx = span.Context()
@@ -161,7 +175,7 @@ func (b *baseReader[T, S]) FirstBy(ctx context.Context, tx bob.Executor, where [
 }
 
 // LastBy picks the last row up
-func (b *baseReader[T, S]) LastBy(ctx context.Context, tx bob.Executor, where []SelMod, loads ...SelMod) (T, error) {
+func (b *baseReader[T, S, ID]) LastBy(ctx context.Context, tx bob.Executor, where []SelMod, loads ...SelMod) (T, error) {
 	var zero T
 	span := sentry.StartSpan(ctx, fmt.Sprintf("db.repo.base.%T.LastBy", zero))
 	ctx = span.Context()
@@ -173,7 +187,7 @@ func (b *baseReader[T, S]) LastBy(ctx context.Context, tx bob.Executor, where []
 }
 
 // All returns all records with ordering
-func (b *baseReader[T, S]) All(ctx context.Context, tx bob.Executor, loads ...SelMod) (S, error) {
+func (b *baseReader[T, S, ID]) All(ctx context.Context, tx bob.Executor, loads ...SelMod) (S, error) {
 	var zero S
 	span := sentry.StartSpan(ctx, fmt.Sprintf("db.repo.base.%T.All", zero))
 	ctx = span.Context()
@@ -190,12 +204,12 @@ func (b *baseReader[T, S]) All(ctx context.Context, tx bob.Executor, loads ...Se
 }
 
 // AllPreload returns all records with eager loading
-func (b *baseReader[T, S]) AllPreload(ctx context.Context, tx bob.Executor, loads ...SelMod) (S, error) {
+func (b *baseReader[T, S, ID]) AllPreload(ctx context.Context, tx bob.Executor, loads ...SelMod) (S, error) {
 	return b.All(ctx, tx, loads...)
 }
 
 // ListBy retrieves records by conditions with ordering
-func (b *baseReader[T, S]) ListBy(ctx context.Context, tx bob.Executor, where []SelMod, loads ...SelMod) (S, error) {
+func (b *baseReader[T, S, ID]) ListBy(ctx context.Context, tx bob.Executor, where []SelMod, loads ...SelMod) (S, error) {
 	var zero S
 	span := sentry.StartSpan(ctx, fmt.Sprintf("db.repo.base.%T.ListBy", zero))
 	ctx = span.Context()
@@ -213,7 +227,7 @@ func (b *baseReader[T, S]) ListBy(ctx context.Context, tx bob.Executor, where []
 }
 
 // SliceBy retrieves records by conditions without default ordering
-func (b *baseReader[T, S]) SliceBy(ctx context.Context, tx bob.Executor, where []SelMod, loads ...SelMod) (S, error) {
+func (b *baseReader[T, S, ID]) SliceBy(ctx context.Context, tx bob.Executor, where []SelMod, loads ...SelMod) (S, error) {
 	var zero S
 	span := sentry.StartSpan(ctx, fmt.Sprintf("db.repo.base.%T.SliceBy", zero))
 	ctx = span.Context()
@@ -230,7 +244,7 @@ func (b *baseReader[T, S]) SliceBy(ctx context.Context, tx bob.Executor, where [
 }
 
 // ListByIDs retrieves records by IDs
-func (b *baseReader[T, S]) ListByIDs(ctx context.Context, tx bob.Executor, ids []int, loads ...SelMod) (S, error) {
+func (b *baseReader[T, S, ID]) ListByIDs(ctx context.Context, tx bob.Executor, ids []ID, loads ...SelMod) (S, error) {
 	var zero S
 	if len(ids) == 0 {
 		// Return empty slice for empty IDs, not an error
@@ -240,7 +254,7 @@ func (b *baseReader[T, S]) ListByIDs(ctx context.Context, tx bob.Executor, ids [
 	ctx = span.Context()
 	defer span.Finish()
 
-	// Convert int slice to expressions for Bob ORM
+	// Convert the IDs to expressions for Bob ORM
 	idExprs := make([]bob.Expression, len(ids))
 	for i, id := range ids {
 		idExprs[i] = mysql.Arg(id)
@@ -253,7 +267,7 @@ func (b *baseReader[T, S]) ListByIDs(ctx context.Context, tx bob.Executor, ids [
 }
 
 // ListPagerBy is pagination retriever with eager preloading
-func (b *baseReader[T, S]) ListPagerBy(ctx context.Context, tx bob.Executor, where []SelMod, limit, offset int, loads ...SelMod) (S, int, error) {
+func (b *baseReader[T, S, ID]) ListPagerBy(ctx context.Context, tx bob.Executor, where []SelMod, limit, offset int, loads ...SelMod) (S, int, error) {
 	var zero S
 	span := sentry.StartSpan(ctx, fmt.Sprintf("db.repo.base.%T.ListPagerBy", zero))
 	ctx = span.Context()
@@ -278,7 +292,7 @@ func (b *baseReader[T, S]) ListPagerBy(ctx context.Context, tx bob.Executor, whe
 }
 
 // SlicePagerBy is pagination retriever without default ordering
-func (b *baseReader[T, S]) SlicePagerBy(ctx context.Context, tx bob.Executor, where []SelMod, limit, offset int, loads ...SelMod) (S, int, error) {
+func (b *baseReader[T, S, ID]) SlicePagerBy(ctx context.Context, tx bob.Executor, where []SelMod, limit, offset int, loads ...SelMod) (S, int, error) {
 	var zero S
 	span := sentry.StartSpan(ctx, fmt.Sprintf("db.repo.base.%T.SlicePagerBy", zero))
 	ctx = span.Context()
@@ -303,7 +317,7 @@ func (b *baseReader[T, S]) SlicePagerBy(ctx context.Context, tx bob.Executor, wh
 }
 
 // Exists checks if a record exists
-func (b *baseReader[T, S]) Exists(ctx context.Context, tx bob.Executor, id int) (bool, error) {
+func (b *baseReader[T, S, ID]) Exists(ctx context.Context, tx bob.Executor, id ID) (bool, error) {
 	ex, err := b.table.Query(sm.Where(b.idColumn.EQ(mysql.Arg(id)))).Exists(ctx, tx)
 	if err != nil {
 		return false, xerrors.Errorf("Exists id=%d: %w", id, err)
@@ -322,7 +336,7 @@ func (b *baseReader[T, S]) Exists(ctx context.Context, tx bob.Executor, id int) 
 //
 // Memory usage: ~17MB regardless of dataset size (vs 1GB for full load)
 // Speed: Single query execution (vs N queries for batch pagination)
-func (b *baseReader[T, S]) Generator(ctx context.Context, tx bob.Executor, base []SelMod, loads ...SelMod) chan *BaseGenerator[S] {
+func (b *baseReader[T, S, ID]) Generator(ctx context.Context, tx bob.Executor, base []SelMod, loads ...SelMod) chan *BaseGenerator[S] {
 	ch := make(chan *BaseGenerator[S])
 
 	go func() {
