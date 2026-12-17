@@ -103,13 +103,14 @@ Each named column gets the value the insert would have written (`VALUES(col)`); 
 
 ## Streaming many rows
 
-`Generator` streams the matching rows through one query and a cursor. `GeneratorByID` reads them in ascending ID order, one query of `GeneratorBatchSize` (1000) rows at a time (`WHERE id > <last ID> ORDER BY id LIMIT 1000`), so no connection is held between batches and eager loads run per batch:
+`Generator` streams the matching rows through one query and a cursor, holding one connection until the stream ends. `GeneratorByID` reads them in ascending ID order, one query of `GeneratorBatchSize` (1000) rows at a time (`WHERE id > <last ID> ORDER BY id LIMIT 1000`, `id > -1` for the first batch), so no pooled connection is held between batches:
 
 ```go
 ctx, cancel := context.WithCancel(ctx)
 defer cancel() // lets the generator stop when the loop returns early
 
-for g := range users.GeneratorByID(ctx, exec, nil) {
+loads := func() []bobby.SelMod { return nil } // or eager loads, built fresh for each batch
+for g := range users.GeneratorByID(ctx, exec, nil, loads) {
 	if g.Err != nil {
 		return g.Err
 	}
@@ -119,7 +120,9 @@ for g := range users.GeneratorByID(ctx, exec, nil) {
 }
 ```
 
-Every batch is sent, including an empty last one when the row count is 0 or a multiple of 1000. When `ctx` is done the generator stops and closes the channel without an error.
+- The base mods must only filter: an `ORDER BY`, `LIMIT` or `OFFSET` in them is an error. A join that returns one ID on several rows can split them across batches.
+- `loads` is called for each batch. A bob `Preload` with a nested `ThenLoad` keeps the models it loaded, so build such mods fresh rather than reusing one value; eager loads add their own queries.
+- Every batch is sent, including an empty last one when the row count is 0 or a multiple of 1000. A consumer that stops reading must cancel `ctx`; the generator then stops and closes the channel without an error.
 
 ## License
 

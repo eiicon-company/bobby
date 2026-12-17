@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -70,7 +69,7 @@ func TestBaseReader_GeneratorByID(t *testing.T) {
 			rec := &recordingExec{Executor: bob.NewDB(db)}
 			var sizes []int
 			var ids []int32
-			for g := range reader.GeneratorByID(context.Background(), rec, bannerRange(startID, tc.count)) {
+			for g := range reader.GeneratorByID(context.Background(), rec, bannerRange(startID, tc.count), nil) {
 				require.NoError(t, g.Err)
 				sizes = append(sizes, len(g.Rows))
 				for _, r := range g.Rows {
@@ -98,15 +97,15 @@ func TestBaseReader_GeneratorByID_QueryShape(t *testing.T) {
 	defer deleteBannerRange(t, db, startID, 1001)
 
 	rec := &recordingExec{Executor: bob.NewDB(db)}
-	for g := range reader.GeneratorByID(context.Background(), rec, bannerRange(startID, 1001)) {
+	for g := range reader.GeneratorByID(context.Background(), rec, bannerRange(startID, 1001), nil) {
 		require.NoError(t, g.Err)
 	}
 
 	require.Len(t, rec.queries, 2)
 	first := strings.Join(strings.Fields(rec.queries[0]), " ")
 	second := strings.Join(strings.Fields(rec.queries[1]), " ")
+	assert.Contains(t, first, "`banners`.`id` > ?", "the first batch takes IDs above -1")
 	assert.Contains(t, first, "ORDER BY `banners`.`id` ASC LIMIT 1000")
-	assert.NotContains(t, first, "`banners`.`id` > ")
 	assert.Contains(t, second, "`banners`.`id` > ?")
 	assert.Contains(t, second, "ORDER BY `banners`.`id` ASC LIMIT 1000")
 }
@@ -120,51 +119,104 @@ func TestBaseReader_GeneratorByID_StopEarly(t *testing.T) {
 	insertBanners(t, db, startID, 3000)
 	defer deleteBannerRange(t, db, startID, 3000)
 
+	// The hooks report each send and the goroutine's end.
+	sends := make(chan struct{}, 10)
+	done := make(chan struct{})
+	generatorBeforeSend = func() { sends <- struct{}{} }
+	generatorDone = func() { close(done) }
+	t.Cleanup(func() { generatorBeforeSend, generatorDone = nil, nil })
+
 	ctx, cancel := context.WithCancel(context.Background())
-	ch := reader.GeneratorByID(ctx, bob.NewDB(db), bannerRange(startID, 3000))
+	defer cancel()
+	ch := reader.GeneratorByID(ctx, bob.NewDB(db), bannerRange(startID, 3000), nil)
 
 	g := <-ch
 	require.NoError(t, g.Err)
 	require.Len(t, g.Rows, 1000)
 
-	// Wait until the generator has read the second batch and is waiting to
-	// send it, then the consumer stops reading and cancels, as a range loop
-	// that returns early with a deferred cancel does. It never reads ch again.
-	require.Eventually(t, generatorSending, 5*time.Second, time.Millisecond)
+	// The generator has read the second batch and is about to send it; the
+	// consumer stops reading and cancels, as a range loop that returns early
+	// with a deferred cancel does. It never reads ch again.
+	<-sends
+	<-sends
 	cancel()
 
-	assert.Eventually(t, func() bool { return !generatorRunning() }, 5*time.Second, 10*time.Millisecond,
-		"the generator goroutine ends although nobody reads the channel")
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the generator goroutine did not end although the context was canceled")
+	}
 	assert.Eventually(t, func() bool { return db.Stats().InUse == 0 }, 5*time.Second, 10*time.Millisecond,
 		"no connection is held after the generator stops")
 }
 
-// generatorRunning reports whether a GeneratorByID goroutine is alive.
-func generatorRunning() bool {
-	return len(generatorStacks()) > 0
+func TestBaseReader_GeneratorByID_LoadsPerBatch(t *testing.T) {
+	db, err := dbMain.Conn()
+	require.NoError(t, err)
+	reader := NewBaseReader(db, models.Banners, models.Banners.Columns.ID, scan.StructMapper[*models.Banner]())
+
+	startID := 230000
+	insertBanners(t, db, startID, 1500)
+	defer deleteBannerRange(t, db, startID, 1500)
+
+	calls := 0
+	loads := func() []SelMod {
+		calls++
+		return nil
+	}
+	batches := 0
+	for g := range reader.GeneratorByID(context.Background(), bob.NewDB(db), bannerRange(startID, 1500), loads) {
+		require.NoError(t, g.Err)
+		batches++
+	}
+	assert.Equal(t, 2, batches)
+	assert.Equal(t, 2, calls, "loads is called once per batch")
 }
 
-// generatorSending reports whether a GeneratorByID goroutine is blocked
-// sending on its channel.
-func generatorSending() bool {
-	for _, st := range generatorStacks() {
-		if strings.Contains(st, "[select]") || strings.Contains(st, "[chan send]") {
-			return true
+func TestBaseReader_GeneratorByID_SkipsNegativeIDs(t *testing.T) {
+	db, err := dbMain.Conn()
+	require.NoError(t, err)
+	reader := NewBaseReader(db, models.Banners, models.Banners.Columns.ID, scan.StructMapper[*models.Banner]())
+
+	_, err = db.ExecContext(context.Background(), "INSERT INTO banners (id, name) VALUES (-5, 'negative'), (240000, 'negative')")
+	require.NoError(t, err)
+	defer func() {
+		_, err := db.ExecContext(context.Background(), "DELETE FROM banners WHERE name = 'negative'")
+		require.NoError(t, err)
+	}()
+
+	var ids []int32
+	base := []SelMod{sm.Where(models.Banners.Columns.Name.EQ(mysql.Arg("negative")))}
+	for g := range reader.GeneratorByID(context.Background(), bob.NewDB(db), base, nil) {
+		require.NoError(t, g.Err)
+		for _, r := range g.Rows {
+			ids = append(ids, r.ID)
 		}
 	}
-	return false
+	assert.Equal(t, []int32{240000}, ids, "IDs above -1 only, as the earlier SQLBoiler AllGenerator read them")
 }
 
-func generatorStacks() []string {
-	buf := make([]byte, 1<<20)
-	n := runtime.Stack(buf, true)
-	var found []string
-	for _, st := range strings.Split(string(buf[:n]), "\n\n") {
-		if strings.Contains(st, ").GeneratorByID.func") {
-			found = append(found, st)
-		}
+func TestBaseReader_GeneratorByID_RejectsPagingBase(t *testing.T) {
+	db, err := dbMain.Conn()
+	require.NoError(t, err)
+	reader := NewBaseReader(db, models.Banners, models.Banners.Columns.ID, scan.StructMapper[*models.Banner]())
+
+	for name, mod := range map[string]SelMod{
+		"order":  sm.OrderBy(models.Banners.Columns.ID).Desc(),
+		"limit":  sm.Limit(5),
+		"offset": sm.Offset(5),
+	} {
+		t.Run(name, func(t *testing.T) {
+			rec := &recordingExec{Executor: bob.NewDB(db)}
+			var errs []error
+			for g := range reader.GeneratorByID(context.Background(), rec, []SelMod{mod}, nil) {
+				errs = append(errs, g.Err)
+			}
+			require.Len(t, errs, 1)
+			assert.Error(t, errs[0])
+			assert.Empty(t, rec.queries, "rejected before any query")
+		})
 	}
-	return found
 }
 
 func TestBaseReader_GeneratorByID_QueryError(t *testing.T) {
@@ -173,7 +225,7 @@ func TestBaseReader_GeneratorByID_QueryError(t *testing.T) {
 	reader := NewBaseReader(db, models.Banners, models.Banners.Columns.ID, scan.StructMapper[*models.Banner]())
 
 	var errs []error
-	for g := range reader.GeneratorByID(context.Background(), bob.NewDB(db), []SelMod{sm.Where(mysql.Raw("no_such_column = 1"))}) {
+	for g := range reader.GeneratorByID(context.Background(), bob.NewDB(db), []SelMod{sm.Where(mysql.Raw("no_such_column = 1"))}, nil) {
 		errs = append(errs, g.Err)
 	}
 	require.Len(t, errs, 1)

@@ -64,7 +64,7 @@ type BaseReaderOf[M any, S ~[]T, T any, ID IDType] interface {
 
 	// GeneratorByID streams the rows in ascending ID order, reading one batch
 	// of GeneratorBatchSize rows per query (keyset pagination on the ID)
-	GeneratorByID(context.Context, bob.Executor, []SelMod, ...SelMod) chan *BaseGenerator[S]
+	GeneratorByID(ctx context.Context, exec bob.Executor, base []SelMod, loads func() []SelMod) chan *BaseGenerator[S]
 }
 
 // GeneratorBatchSize is the number of rows GeneratorByID reads per query.
@@ -405,18 +405,28 @@ func (b *baseReader[T, S, ID]) Generator(ctx context.Context, tx bob.Executor, b
 
 // GeneratorByID streams the rows that match base in ascending ID order. Each
 // batch is one query: WHERE <base> AND id > <last ID of the previous batch>
-// ORDER BY id LIMIT GeneratorBatchSize, with loads applied to it, so no
-// connection is held between batches and eager loads run per batch.
+// ORDER BY id LIMIT GeneratorBatchSize (id > -1 for the first batch), so no
+// connection of the pool is held between batches (a transaction passed as
+// exec holds its own). Eager loads add their own queries per batch.
+//
+// base must not order, limit or offset the rows, which would break the
+// paging; such a base is an error. loads, which may be nil, is called for
+// each batch, because a bob Preload with a nested ThenLoad keeps the models
+// it loaded and must not be reused across queries. A join that returns one
+// ID on several rows can split them across batches and lose the rest.
 //
 // Every batch is sent, including an empty last one when the row count is 0
 // or a multiple of GeneratorBatchSize; the channel closes after the last
-// batch or an error. When ctx is done the goroutine stops sending and closes
-// the channel without an error, so a consumer that stops reading early must
-// cancel ctx to let it finish.
-func (b *baseReader[T, S, ID]) GeneratorByID(ctx context.Context, tx bob.Executor, base []SelMod, loads ...SelMod) chan *BaseGenerator[S] {
+// batch or after an error. The next ID is read before a batch is sent, so the
+// consumer may change the rows. A consumer that stops reading must cancel
+// ctx: a pending send then stops and the channel closes without an error.
+func (b *baseReader[T, S, ID]) GeneratorByID(ctx context.Context, tx bob.Executor, base []SelMod, loads func() []SelMod) chan *BaseGenerator[S] {
 	ch := make(chan *BaseGenerator[S])
 
 	send := func(g *BaseGenerator[S]) bool {
+		if generatorBeforeSend != nil {
+			generatorBeforeSend()
+		}
 		select {
 		case ch <- g:
 			return true
@@ -424,44 +434,89 @@ func (b *baseReader[T, S, ID]) GeneratorByID(ctx context.Context, tx bob.Executo
 			return false
 		}
 	}
+	batchMods := func(after bob.Expression) []SelMod {
+		mods := append([]SelMod{}, base...)
+		mods = append(mods,
+			sm.Where(b.idColumn.GT(after)),
+			sm.OrderBy(b.idColumn.String()).Asc(),
+			sm.Limit(GeneratorBatchSize),
+		)
+		if loads != nil {
+			mods = append(mods, loads()...)
+		}
+		return mods
+	}
 
 	go func() {
 		defer close(ch)
+		if generatorDone != nil {
+			defer generatorDone()
+		}
 
+		if err := checkPagingFree(base); err != nil {
+			send(&BaseGenerator[S]{Err: xerrors.Errorf("GeneratorByID base: %w", err)})
+			return
+		}
+
+		// The first batch takes every ID above -1, as the earlier SQLBoiler
+		// AllGenerator did; later ones start after the last ID sent.
+		after := mysql.Arg(-1)
 		var last ID
 		for first := true; ; first = false {
 			if ctx.Err() != nil {
 				return
 			}
 
-			mods := append([]SelMod{}, base...)
-			if !first {
-				mods = append(mods, sm.Where(b.idColumn.GT(mysql.Arg(last))))
-			}
-			mods = append(mods, sm.OrderBy(b.idColumn.String()).Asc(), sm.Limit(GeneratorBatchSize))
-			mods = append(mods, loads...)
-
-			rows, err := b.table.Query(mods...).All(ctx, tx)
+			rows, err := b.table.Query(batchMods(after)...).All(ctx, tx)
 			if err != nil {
 				if ctx.Err() == nil {
 					send(&BaseGenerator[S]{Err: xerrors.Errorf("GeneratorByID: %w", err)})
 				}
 				return
 			}
-			if !send(&BaseGenerator[S]{Rows: rows}) {
-				return
-			}
-			if len(rows) < GeneratorBatchSize {
-				return
+
+			full := len(rows) >= GeneratorBatchSize
+			var next ID
+			if full {
+				next, err = extractID[ID](rows[len(rows)-1])
+				if err == nil && !first && next <= last {
+					err = xerrors.Errorf("ID %d of the last row does not advance past %d; is the model's ID field the id column?", next, last)
+				}
 			}
 
-			last, err = extractID[ID](rows[len(rows)-1])
+			if !send(&BaseGenerator[S]{Rows: rows}) || !full {
+				return
+			}
 			if err != nil {
 				send(&BaseGenerator[S]{Err: xerrors.Errorf("GeneratorByID last ID: %w", err)})
 				return
 			}
+			last, after = next, mysql.Arg(next)
 		}
 	}()
 
 	return ch
 }
+
+// checkPagingFree returns an error when mods order, limit or offset the rows.
+func checkPagingFree(mods []SelMod) error {
+	var q dialect.SelectQuery
+	for _, m := range mods {
+		m.Apply(&q)
+	}
+	switch {
+	case len(q.OrderBy.Expressions) > 0:
+		return xerrors.New("it has an ORDER BY")
+	case q.Limit.Count != nil:
+		return xerrors.New("it has a LIMIT")
+	case q.Offset.Count != nil:
+		return xerrors.New("it has an OFFSET")
+	}
+	return nil
+}
+
+// Test hooks: called before each send and when the generator goroutine ends.
+var (
+	generatorBeforeSend func()
+	generatorDone       func()
+)
