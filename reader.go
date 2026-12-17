@@ -65,7 +65,7 @@ type BaseReader[M any, S ~[]T, T any] interface {
 type baseReader[T any, S ~[]T] struct {
 	db       *sql.DB
 	table    TableQuerier[T, S]
-	idColumn mysql.Expression
+	idColumn IDColumn
 	mapper   scan.Mapper[T] // Mapper function for cursor operations
 }
 
@@ -73,7 +73,7 @@ type baseReader[T any, S ~[]T] struct {
 func NewBaseReader[T any, S ~[]T](
 	db *sql.DB,
 	table TableQuerier[T, S],
-	idColumn mysql.Expression,
+	idColumn IDColumn,
 	mapper scan.Mapper[T],
 ) BaseReader[T, S, T] {
 	return &baseReader[T, S]{
