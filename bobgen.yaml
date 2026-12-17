@@ -1,25 +1,22 @@
+# Generates the models used by this package's tests from testdata/schema.sql.
+# Load the schema into a scratch database, then run (use the bob version in go.mod):
+#   MYSQL_DSN="root:@tcp(127.0.0.1:3306)/bobby_codegen?parseTime=true" go run github.com/stephenafamo/bob/gen/bobgen-mysql@v0.51.0 -c bobgen.yaml
 mysql:
   dsn: "root:@tcp(127.0.0.1:3306)/bobby_codegen?parseTime=true"
-  concurrency: 10
 
-output: "internal/testmodels"
-pkgname: "testmodels"
-struct_tag_casing: "snake"
 no_tests: true
 
+plugins_preset: "all"
 plugins:
   models:
-    enabled: true
-    dest: "internal/testmodels"
     pkgname: "testmodels"
+    destination: "internal/testmodels"
   dbinfo:
-    enabled: true
-    dest: "internal/testdbinfo"
     pkgname: "testdbinfo"
+    destination: "internal/testdbinfo"
   enums:
-    enabled: true
-    dest: "internal/testenums"
     pkgname: "testenums"
+    destination: "internal/testenums"
   factory:
     disabled: true
   dberrors:
