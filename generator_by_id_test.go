@@ -10,6 +10,7 @@ import (
 
 	"github.com/stephenafamo/bob"
 	"github.com/stephenafamo/bob/dialect/mysql"
+	"github.com/stephenafamo/bob/dialect/mysql/dialect"
 	"github.com/stephenafamo/bob/dialect/mysql/sm"
 	"github.com/stephenafamo/scan"
 	"github.com/stretchr/testify/assert"
@@ -251,16 +252,36 @@ func TestBaseReader_GeneratorByID_RawOrCondition(t *testing.T) {
 	require.NoError(t, err)
 	defer deleteBannerRange(t, db, 250000, 1001)
 
-	base := []SelMod{sm.Where(mysql.Raw("name = 'a' OR name = 'b'"))}
-	seen := map[int32]int{}
-	for g := range reader.GeneratorByID(context.Background(), bob.NewDB(db), base, nil) {
-		require.NoError(t, g.Err)
-		for _, r := range g.Rows {
-			seen[r.ID]++
-		}
+	for name, base := range map[string][]SelMod{
+		"raw expression": {sm.Where(mysql.Raw("name = 'a' OR name = 'b'"))},
+		"string condition": {bob.ModFunc[*dialect.SelectQuery](func(q *dialect.SelectQuery) {
+			q.AppendWhere("name = 'a' OR name = 'b'")
+		})},
+		"condition from loads": nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			var loads func() []SelMod
+			if base == nil {
+				loads = func() []SelMod { return []SelMod{sm.Where(mysql.Raw("name = 'a' OR name = 'b'"))} }
+			}
+			seen := map[int32]int{}
+			for g := range reader.GeneratorByID(context.Background(), bob.NewDB(db), base, loads) {
+				require.NoError(t, g.Err)
+				for _, r := range g.Rows {
+					seen[r.ID]++
+				}
+			}
+			assert.Len(t, seen, 1001)
+			for id, n := range seen {
+				assert.Equal(t, 1, n, "ID %d sent once", id)
+			}
+		})
 	}
-	assert.Len(t, seen, 1001)
-	for id, n := range seen {
-		assert.Equal(t, 1, n, "ID %d sent once", id)
-	}
+}
+
+func TestHasIDField(t *testing.T) {
+	assert.True(t, hasIDField[*models.Banner]())
+	assert.True(t, hasIDField[*models.Counter]())
+	assert.False(t, hasIDField[*struct{ UserID int }]())
+	assert.False(t, hasIDField[*struct{ ID string }]())
 }

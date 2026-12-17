@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"reflect"
 
 	"github.com/getsentry/sentry-go"
 	"github.com/stephenafamo/bob"
@@ -409,12 +410,15 @@ func (b *baseReader[T, S, ID]) Generator(ctx context.Context, tx bob.Executor, b
 // connection of the pool is held between batches (a transaction passed as
 // exec holds its own). Eager loads add their own queries per batch.
 //
-// base must only filter: an ORDER BY, LIMIT, OFFSET or set operation in it
-// would break the paging and is an error. Each of its WHERE conditions is put
-// in parentheses before the ID condition is added, so a raw "a OR b" stays
-// one condition. loads, which may be nil, is called for each batch, because a
-// bob Preload with a nested ThenLoad keeps the models it loaded and must not
-// be reused across queries. A join that returns one ID on several rows can
+// base must only filter, and loads only load: an ORDER BY, LIMIT, OFFSET or
+// set operation in their mods would break the paging and is an error. They
+// are checked as applied to the query; a contextual mod or a query hook that
+// changes the query when it is built is not checked and must not page it.
+// Each WHERE condition they add is put in parentheses before the ID condition
+// is added, so a raw "a OR b" stays one condition. The model's ID field must
+// hold the id column. loads, which may be nil, is called for each batch,
+// because a bob Preload with a nested ThenLoad keeps the models it loaded and
+// must not be reused across queries. A join that returns one ID on several rows can
 // lose that ID's rows past a batch boundary, since the next batch starts
 // after that ID.
 //
@@ -437,34 +441,44 @@ func (b *baseReader[T, S, ID]) GeneratorByID(ctx context.Context, tx bob.Executo
 			return false
 		}
 	}
-	// guard runs right after base, on the real query: it records whether base
-	// pages the rows and puts each of base's WHERE conditions in parentheses.
+	// guard runs after base and loads, on the real query: it records whether
+	// they page the rows and puts each WHERE condition in parentheses.
 	var baseErr error
 	guard := bob.ModFunc[*dialect.SelectQuery](func(q *dialect.SelectQuery) {
 		baseErr = checkPagingFree(q)
 		for i, c := range q.Where.Conditions {
-			if e, ok := c.(bob.Expression); ok {
-				q.Where.Conditions[i] = mysql.Group(e)
+			switch c := c.(type) {
+			case bob.Expression:
+				q.Where.Conditions[i] = mysql.Group(c)
+			case string:
+				q.Where.Conditions[i] = mysql.Group(mysql.Raw(c))
+			case []byte:
+				q.Where.Conditions[i] = mysql.Group(mysql.Raw(string(c)))
 			}
 		}
 	})
 	batchMods := func(after bob.Expression) []SelMod {
 		mods := append([]SelMod{}, base...)
-		mods = append(mods, guard,
+		if loads != nil {
+			mods = append(mods, loads()...)
+		}
+		return append(mods, guard,
 			sm.Where(b.idColumn.GT(after)),
 			sm.OrderBy(b.idColumn.String()).Asc(),
 			sm.Limit(GeneratorBatchSize),
 		)
-		if loads != nil {
-			mods = append(mods, loads()...)
-		}
-		return mods
 	}
 
 	go func() {
 		defer close(ch)
 		if generatorDone != nil {
 			defer generatorDone()
+		}
+
+		if !hasIDField[T]() {
+			var zero T
+			send(&BaseGenerator[S]{Err: xerrors.Errorf("GeneratorByID: %T has no integer ID field to page by", zero)})
+			return
 		}
 
 		// The first batch takes every ID above -1, as the earlier SQLBoiler
@@ -512,6 +526,32 @@ func (b *baseReader[T, S, ID]) GeneratorByID(ctx context.Context, tx bob.Executo
 	}()
 
 	return ch
+}
+
+// hasIDField reports whether the model has an integer ID field, which
+// GeneratorByID reads to start the next batch.
+func hasIDField[T any]() bool {
+	t := reflect.TypeFor[T]()
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if t.Kind() != reflect.Struct {
+		return false
+	}
+	f, ok := t.FieldByName("ID")
+	if !ok {
+		return false
+	}
+	ft := f.Type
+	for ft.Kind() == reflect.Pointer {
+		ft = ft.Elem()
+	}
+	switch ft.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return true
+	}
+	return false
 }
 
 // checkPagingFree returns an error when the query orders, limits or offsets
