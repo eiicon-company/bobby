@@ -9,6 +9,7 @@ import (
 	"github.com/getsentry/sentry-go"
 	"github.com/stephenafamo/bob"
 	"github.com/stephenafamo/bob/dialect/mysql"
+	"github.com/stephenafamo/bob/dialect/mysql/dialect"
 	sm "github.com/stephenafamo/bob/dialect/mysql/sm"
 	"github.com/stephenafamo/scan"
 	"golang.org/x/xerrors"
@@ -106,6 +107,19 @@ func (b *baseReader[T, S]) Find(ctx context.Context, tx bob.Executor, id int, lo
 	return r, nil
 }
 
+// limitOne asks the database for one row. One() adds no LIMIT, and the driver
+// reads every remaining matching row when the rows are closed. Applied last,
+// it replaces any limit the caller passed, as SQLBoiler's One() does. With
+// UNION, INTERSECT or EXCEPT it limits the combined result, not the first
+// query, so the set operation still sees every row of each side.
+var limitOne = bob.ModFunc[*dialect.SelectQuery](func(q *dialect.SelectQuery) {
+	if len(q.Combines.Queries) > 0 {
+		q.CombinedLimit.SetLimit(1)
+		return
+	}
+	q.Limit.SetLimit(1)
+})
+
 // FindBy retrieves a single record by conditions
 func (b *baseReader[T, S]) FindBy(ctx context.Context, tx bob.Executor, where []SelMod, loads ...SelMod) (T, error) {
 	var zero T
@@ -115,11 +129,7 @@ func (b *baseReader[T, S]) FindBy(ctx context.Context, tx bob.Executor, where []
 
 	mods := append([]SelMod{}, where...)
 	mods = append(mods, loads...)
-	// One() adds no LIMIT, and the driver reads every remaining matching row
-	// when the rows are closed, so ask the database for one row only. The
-	// limit goes last and replaces any limit the caller passed, as SQLBoiler's
-	// One() does, so a locking read locks what it did under SQLBoiler.
-	mods = append(mods, sm.Limit(1))
+	mods = append(mods, limitOne)
 
 	r, err := b.table.Query(mods...).One(ctx, tx)
 	if err != nil {
