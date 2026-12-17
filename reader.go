@@ -115,6 +115,9 @@ func (b *baseReader[T, S]) FindBy(ctx context.Context, tx bob.Executor, where []
 
 	mods := append([]SelMod{}, where...)
 	mods = append(mods, loads...)
+	// One() adds no LIMIT, and the driver reads every remaining matching row
+	// when the rows are closed, so ask the database for one row only.
+	mods = append(mods, sm.Limit(1))
 
 	r, err := b.table.Query(mods...).One(ctx, tx)
 	if err != nil {
@@ -221,7 +224,7 @@ func (b *baseReader[T, S]) ListByIDs(ctx context.Context, tx bob.Executor, ids [
 		// Return empty slice for empty IDs, not an error
 		return zero, nil
 	}
-	span := sentry.StartSpan(ctx, fmt.Sprintf("db.repo.base.%T.SliceBy", zero))
+	span := sentry.StartSpan(ctx, fmt.Sprintf("db.repo.base.%T.ListByIDs", zero))
 	ctx = span.Context()
 	defer span.Finish()
 
@@ -240,7 +243,7 @@ func (b *baseReader[T, S]) ListByIDs(ctx context.Context, tx bob.Executor, ids [
 // ListPagerBy is pagination retriever with eager preloading
 func (b *baseReader[T, S]) ListPagerBy(ctx context.Context, tx bob.Executor, where []SelMod, limit, offset int, loads ...SelMod) (S, int, error) {
 	var zero S
-	span := sentry.StartSpan(ctx, fmt.Sprintf("db.repo.base.%T.SliceBy", zero))
+	span := sentry.StartSpan(ctx, fmt.Sprintf("db.repo.base.%T.ListPagerBy", zero))
 	ctx = span.Context()
 	defer span.Finish()
 
@@ -265,7 +268,7 @@ func (b *baseReader[T, S]) ListPagerBy(ctx context.Context, tx bob.Executor, whe
 // SlicePagerBy is pagination retriever without default ordering
 func (b *baseReader[T, S]) SlicePagerBy(ctx context.Context, tx bob.Executor, where []SelMod, limit, offset int, loads ...SelMod) (S, int, error) {
 	var zero S
-	span := sentry.StartSpan(ctx, fmt.Sprintf("db.repo.base.%T.SliceBy", zero))
+	span := sentry.StartSpan(ctx, fmt.Sprintf("db.repo.base.%T.SlicePagerBy", zero))
 	ctx = span.Context()
 	defer span.Finish()
 

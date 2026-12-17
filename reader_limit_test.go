@@ -1,0 +1,60 @@
+package bobby
+
+import (
+	"context"
+	"database/sql"
+	"strings"
+	"testing"
+
+	"github.com/stephenafamo/bob"
+	"github.com/stephenafamo/bob/dialect/mysql"
+	"github.com/stephenafamo/bob/dialect/mysql/sm"
+	"github.com/stephenafamo/scan"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	models "github.com/eiicon-company/bobby/internal/testmodels"
+)
+
+// recordingExec records the SQL of every query it forwards.
+type recordingExec struct {
+	bob.Executor
+	queries []string
+}
+
+func (r *recordingExec) QueryContext(ctx context.Context, query string, args ...any) (scan.Rows, error) {
+	r.queries = append(r.queries, query)
+	return r.Executor.QueryContext(ctx, query, args...)
+}
+
+func (r *recordingExec) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	r.queries = append(r.queries, query)
+	return r.Executor.ExecContext(ctx, query, args...)
+}
+
+func TestBaseReader_FindBy_LimitsToOneRow(t *testing.T) {
+	db, err := dbMain.Conn()
+	require.NoError(t, err)
+
+	ctx := context.Background()
+	startID := 90090
+	count := 10
+	defer cleanupBanners(t, db, makeIDRange(startID, count)...)
+
+	repo := newBannerRepo(newBannerRepoIn{Env: &testEnv{}, DB: db})
+	setupGeneratorTestData(t, db, bob.NewDB(db), repo, startID, count)
+
+	reader := NewBaseReader(db, models.Banners, models.Banners.Columns.ID, scan.StructMapper[*models.Banner]())
+	exec := &recordingExec{Executor: bob.NewDB(db)}
+
+	// Every row in the range matches, so without a LIMIT the driver would read all of them.
+	banner, err := reader.FindBy(ctx, exec, []SelMod{
+		sm.Where(models.Banners.Columns.ID.GTE(mysql.Arg(startID))),
+		sm.Where(models.Banners.Columns.ID.LT(mysql.Arg(startID + count))),
+	})
+	require.NoError(t, err)
+	assert.NotZero(t, banner.ID)
+
+	require.Len(t, exec.queries, 1)
+	assert.True(t, strings.HasSuffix(strings.TrimSpace(exec.queries[0]), "LIMIT 1"), "query: %s", exec.queries[0])
+}
