@@ -169,6 +169,13 @@ func TestUpsertOnDuplicateKey(t *testing.T) {
 		assert.Equal(t, "old", readTag(t, db, "bad").label)
 	})
 
+	t.Run("an empty column slice of the caller is not written", func(t *testing.T) {
+		defer deleteTags(t, db, "spare")
+		cols := []string{"keep", "these"}
+		require.NoError(t, repo.UpsertOnDuplicateKey(ctx, exec, &models.Tag{Code: "spare", Label: "x"}, cols[:0]...))
+		assert.Equal(t, []string{"keep", "these"}, cols)
+	})
+
 	t.Run("a nil model is an error", func(t *testing.T) {
 		require.Error(t, repo.UpsertOnDuplicateKey(ctx, exec, nil))
 	})

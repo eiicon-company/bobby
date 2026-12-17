@@ -501,6 +501,8 @@ func (b *baseWriter[T, S, TSet, C, ID]) UpsertOnDuplicateKey(ctx context.Context
 
 	writable := setterColumns[TSet]()
 	if len(updateColumns) == 0 {
+		// A new slice, so an empty caller slice with spare capacity is not written.
+		updateColumns = make([]string, 0, len(writable))
 		for _, col := range writable {
 			if col != pk {
 				updateColumns = append(updateColumns, col)
@@ -576,7 +578,7 @@ func isAutoIncrementPK[T any](col string) bool {
 }
 
 // keepCreatedAt sets the setter's CreatedAt from the model when the model has
-// a non-zero one; Create leaves CreatedAt to the database default.
+// a non-zero one, of any type; Create leaves CreatedAt to the database default.
 func keepCreatedAt[T any, TSet any](m T, setter TSet) {
 	modelField := reflect.ValueOf(m).Elem().FieldByName("CreatedAt")
 	setterField := reflect.ValueOf(setter).Elem().FieldByName("CreatedAt")
@@ -586,7 +588,7 @@ func keepCreatedAt[T any, TSet any](m T, setter TSet) {
 	if !isOptionalSet(modelField) {
 		return
 	}
-	if t, ok := unwrapOptional(modelField).Interface().(time.Time); !ok || t.IsZero() {
+	if unwrapOptional(modelField).IsZero() {
 		return
 	}
 	callSetterMethod(setterField, modelField)
