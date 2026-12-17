@@ -79,6 +79,9 @@ func TestWithZeroBools(t *testing.T) {
 		assert.False(t, active, "insert")
 
 		require.NoError(t, repo.UpsertOnDuplicateKey(ctx, exec, &models.Flag{Name: "upsert", IsActive: true}))
+		active, _ = readFlag(t, db, "upsert")
+		assert.True(t, active, "update to true")
+
 		require.NoError(t, repo.UpsertOnDuplicateKey(ctx, exec, &models.Flag{Name: "upsert", IsActive: false}))
 		active, _ = readFlag(t, db, "upsert")
 		assert.False(t, active, "update")

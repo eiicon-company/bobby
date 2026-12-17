@@ -48,8 +48,8 @@ type options struct {
 	writeZeroBools bool
 }
 
-// WithZeroBools makes Create and UpsertOnDuplicateKey write every plain bool
-// field of the model, false included. Without it a false bool whose column
+// WithZeroBools makes Create and UpsertOnDuplicateKey write every writable
+// plain bool field of the model, false included. Without it a false bool whose column
 // has a database default is left out, so the column gets its default, which
 // for DEFAULT 1 is true. SQLBoiler models written with boil.Greylist of their
 // bool columns behave as with this option.

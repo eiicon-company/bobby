@@ -105,7 +105,7 @@ Each named column gets the value the insert would have written (`VALUES(col)`); 
 
 Constructors take options after their arguments:
 
-- `WithZeroBools()`: `Create` and `UpsertOnDuplicateKey` write every plain `bool` field, `false` included. Without it a `false` bool whose column has a database default is left out, so a `DEFAULT 1` column becomes true. Use it for models that SQLBoiler wrote with `boil.Greylist` of their bool columns.
+- `WithZeroBools()`: `Create` and `UpsertOnDuplicateKey` write every writable plain `bool` field, `false` included (generated columns stay out). Without it a `false` bool whose column has a database default is left out, so a `DEFAULT 1` column becomes true. Use it for models that SQLBoiler wrote with `boil.Greylist` of their bool columns.
 
 ```go
 repo := bobby.NewBaseRepoOf[types.Uint64](db, models.Users, models.Users.Columns.ID, scan.StructMapper[*models.User](), dbinfo.Users, bobby.WithZeroBools())
