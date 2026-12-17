@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"math"
 	"reflect"
 	"strconv"
 	"time"
@@ -118,7 +119,8 @@ func toID[ID IDType](v any) (ID, error) {
 			return signedToID[ID](x)
 		}
 		// A plain decimal above math.MaxInt64, which only an unsigned ID holds.
-		if x, err := strconv.ParseUint(str, 10, 64); err == nil {
+		// Smaller values keep cast's verdict ("08" is a bad octal number).
+		if x, err := strconv.ParseUint(str, 10, 64); err == nil && x > math.MaxInt64 {
 			return unsignedToID[ID](x)
 		}
 		return 0, xerrors.Errorf("ID %q is not an integer", str)

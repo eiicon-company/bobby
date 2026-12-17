@@ -90,6 +90,11 @@ func TestToID(t *testing.T) {
 		_, err = toID[int]("abc")
 		assert.Error(t, err)
 
+		for _, str := range []string{"08", "09"} {
+			_, err = toID[uint64](str)
+			assert.Error(t, err, "cast.ToIntE rejected %q as a bad octal number", str)
+		}
+
 		_, err = toID[uint64]("++7")
 		assert.Error(t, err, "cast.ToIntE rejected it, so it must not become 7")
 
