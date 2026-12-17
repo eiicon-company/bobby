@@ -109,7 +109,7 @@ Each named column gets the value the insert would have written (`VALUES(col)`); 
 ctx, cancel := context.WithCancel(ctx)
 defer cancel() // lets the generator stop when the loop returns early
 
-for g := range users.GeneratorByID(ctx, exec, nil, models.SelectThenLoad.User.Roles()) {
+for g := range users.GeneratorByID(ctx, exec, nil) {
 	if g.Err != nil {
 		return g.Err
 	}
