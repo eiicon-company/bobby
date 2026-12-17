@@ -99,7 +99,7 @@ err := tags.UpsertOnDuplicateKey(ctx, exec, &models.Tag{Code: "go", Label: "Go"}
 err = tags.UpsertOnDuplicateKey(ctx, exec, tag)
 ```
 
-Each named column gets the value the insert would have written (`VALUES(col)`); a column the insert leaves out (a zero value with a database default) gets its default. The row is then read back into the model. The table needs a single-column integer primary key.
+Each named column gets the value the insert would have written (`VALUES(col)`); a column the insert leaves out (a zero value with a database default) gets its default. Column names must be columns the setter writes. A non-zero `CreatedAt` in the model is written, so a re-saved model keeps it. The row is then read back into the model with `SELECT ... FOR UPDATE`; the write is one statement, the read back a second one. The table needs a single-column integer primary key.
 
 ## License
 

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/stephenafamo/bob/dialect/mysql"
 	"github.com/stephenafamo/bob/dialect/mysql/dm"
 	"github.com/stephenafamo/bob/dialect/mysql/im"
+	"github.com/stephenafamo/bob/dialect/mysql/sm"
 	"github.com/volatiletech/strmangle"
 	"golang.org/x/xerrors"
 
@@ -465,63 +467,114 @@ func (b *baseWriter[T, S, TSet, C, ID]) UpsertLegacy(ctx context.Context, tx bob
 
 // UpsertOnDuplicateKey runs INSERT ... ON DUPLICATE KEY UPDATE, so a
 // concurrent insert of the same unique key updates the existing row instead
-// of failing, which UpsertLegacy's read-then-write cannot promise.
+// of failing, which UpsertLegacy's read-then-write cannot promise. The write
+// is one statement; reading the row back is a second one.
 //
-// It inserts the columns Create would. When the insert collides with the
-// primary key or a unique key, it sets each of updateColumns to the value the
-// insert would have written (VALUES(col); a column the insert left out gets
-// its default). With no updateColumns it sets every column the setter can
-// write except the primary key, as SQLBoiler's Upsert does with
-// boil.Infer(). It then reads the inserted or updated row back into m,
-// preserving m's R field.
+// It inserts the columns Create would, plus CreatedAt when m has one, so a
+// re-saved model keeps it as with SQLBoiler. When the insert collides with
+// the primary key or a unique key, it sets each of updateColumns to the value
+// the insert would have written (VALUES(col); a column the insert left out
+// gets its default). With no updateColumns it sets every column the setter
+// can write except the primary key, as SQLBoiler's Upsert does with
+// boil.Infer(). updateColumns must be columns the setter can write.
 //
-// The table needs a single-column integer primary key: the statement also
-// sets pk = LAST_INSERT_ID(pk), so the driver reports the updated row's ID.
+// It then reads the inserted or updated row back into m with a locking read,
+// so a transaction sees the latest row, preserving m's R field. The table
+// needs a single-column integer primary key: the statement also sets
+// pk = LAST_INSERT_ID(pk), so the driver reports the updated row's ID; for a
+// key without AUTO_INCREMENT an inserted row is found by m's ID.
 func (b *baseWriter[T, S, TSet, C, ID]) UpsertOnDuplicateKey(ctx context.Context, tx bob.Executor, m T, updateColumns ...string) error {
+	if reflect.ValueOf(m).IsNil() {
+		return xerrors.New("UpsertOnDuplicateKey: nil model")
+	}
 	pks := b.table.PrimaryKey().Names()
 	if len(pks) != 1 {
 		return xerrors.Errorf("UpsertOnDuplicateKey needs a single-column primary key, got %v", pks)
 	}
 	pk := pks[0]
 
+	writable := setterColumns[TSet]()
 	if len(updateColumns) == 0 {
-		for _, col := range setterColumns[TSet]() {
+		for _, col := range writable {
 			if col != pk {
 				updateColumns = append(updateColumns, col)
 			}
 		}
 	}
+	if len(updateColumns) == 0 {
+		return xerrors.New("UpsertOnDuplicateKey: no column to update")
+	}
+	for _, col := range updateColumns {
+		if !slices.Contains(writable, col) {
+			return xerrors.Errorf("UpsertOnDuplicateKey: %q is not a column the setter writes", col)
+		}
+	}
 
 	setter := buildSetterForCreate[T, TSet](m, b.infos)
+	keepCreatedAt(m, setter)
+
 	quotedPK := "`" + strings.ReplaceAll(pk, "`", "``") + "`"
-	query, args, err := bob.Build(ctx, b.table.Insert(setter, im.OnDuplicateKeyUpdate(
+	res, err := bob.Exec(ctx, tx, b.table.Insert(setter, im.OnDuplicateKeyUpdate(
 		im.UpdateWithValues(updateColumns...),
 		im.UpdateCol(pk).To(mysql.Raw("LAST_INSERT_ID("+quotedPK+")")),
 	)))
 	if err != nil {
-		return xerrors.Errorf("UpsertOnDuplicateKey build: %w", err)
-	}
-	// bob's Exec returns only the affected row count; the ID needs sql.Result.
-	res, err := tx.ExecContext(ctx, query, args...)
-	if err != nil {
 		return xerrors.Errorf("UpsertOnDuplicateKey execute: %w", err)
 	}
 
-	lastID, err := res.LastInsertId()
+	id, err := upsertedID[ID](res, m)
 	if err != nil {
-		return xerrors.Errorf("UpsertOnDuplicateKey last insert id: %w", err)
-	}
-	id, err := signedToID[ID](lastID)
-	if err != nil {
-		return xerrors.Errorf("UpsertOnDuplicateKey last insert id: %w", err)
+		return xerrors.Errorf("UpsertOnDuplicateKey: %w", err)
 	}
 
-	saved, err := b.reader.Find(ctx, tx, id)
+	saved, err := b.reader.Find(ctx, tx, id, sm.ForUpdate())
 	if err != nil {
 		return xerrors.Errorf("UpsertOnDuplicateKey reload id=%d: %w", id, err)
 	}
 	copyWithPreservedR(m, saved)
 	return nil
+}
+
+// upsertedID returns the ID of the row an upsert wrote: the driver's last
+// insert ID (an int64, so an unsigned ID above math.MaxInt64 comes back
+// negative and is turned back), or m's ID when that is 0, which happens when
+// a key without AUTO_INCREMENT was inserted.
+func upsertedID[ID IDType, T any](res sql.Result, m T) (ID, error) {
+	lastID, err := res.LastInsertId()
+	if err != nil {
+		return 0, xerrors.Errorf("last insert id: %w", err)
+	}
+	if lastID < 0 {
+		return unsignedToID[ID](uint64(lastID))
+	}
+	if lastID > 0 {
+		return signedToID[ID](lastID)
+	}
+	id, err := extractID[ID](m)
+	if err != nil {
+		return 0, xerrors.Errorf("model ID: %w", err)
+	}
+	if id == 0 {
+		return 0, xerrors.New("no ID: the database reported none and the model has none")
+	}
+	return id, nil
+}
+
+// keepCreatedAt sets the setter's CreatedAt from the model when the model has
+// a non-zero one; Create leaves CreatedAt to the database default.
+func keepCreatedAt[T any, TSet any](m T, setter TSet) {
+	modelField := reflect.ValueOf(m).Elem().FieldByName("CreatedAt")
+	setterField := reflect.ValueOf(setter).Elem().FieldByName("CreatedAt")
+	if !modelField.IsValid() || !setterField.IsValid() {
+		return
+	}
+	if !isOptionalSet(modelField) {
+		return
+	}
+	if t, ok := unwrapOptional(modelField).Interface().(time.Time); !ok || t.IsZero() {
+		return
+	}
+	callSetterMethod(setterField, modelField)
 }
 
 // setterColumns returns the columns a bob setter can write, from its db tags.

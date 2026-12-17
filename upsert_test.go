@@ -3,11 +3,13 @@ package bobby
 import (
 	"context"
 	"database/sql"
+	"math"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/stephenafamo/bob"
+	"github.com/stephenafamo/bob/types"
 	"github.com/stephenafamo/scan"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -123,6 +125,7 @@ func TestUpsertOnDuplicateKey(t *testing.T) {
 		require.NoError(t, repo.UpsertOnDuplicateKey(ctx, rec, &models.Tag{Code: "sql", Label: "x"}, "label"))
 
 		require.Len(t, rec.queries, 2, "the upsert, then the read back")
+		assert.True(t, strings.HasSuffix(strings.TrimSpace(rec.queries[1]), "FOR UPDATE"), rec.queries[1])
 		upsert := strings.Join(strings.Fields(rec.queries[0]), " ")
 		assert.Contains(t, upsert, "ON DUPLICATE KEY UPDATE `label` = VALUES(`label`), `id` = LAST_INSERT_ID(`id`)")
 		assert.True(t, strings.HasPrefix(strings.TrimSpace(rec.queries[1]), "SELECT"), rec.queries[1])
@@ -133,18 +136,22 @@ func TestUpsertOnDuplicateKey(t *testing.T) {
 		const workers = 16
 		var wg sync.WaitGroup
 		errs := make([]error, workers)
+		ms := make([]*models.Tag, workers)
 		for i := range workers {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				errs[i] = repo.UpsertOnDuplicateKey(ctx, exec, &models.Tag{Code: "race", Label: "w"}, "label")
+				ms[i] = &models.Tag{Code: "race", Label: "w"}
+				errs[i] = repo.UpsertOnDuplicateKey(ctx, exec, ms[i], "label")
 			}()
 		}
 		wg.Wait()
+		row := readTag(t, db, "race")
+		assert.Equal(t, 1, row.count)
 		for i, err := range errs {
 			assert.NoError(t, err, "worker %d", i)
+			assert.Equal(t, row.id, ms[i].ID, "worker %d reads back the one row", i)
 		}
-		assert.Equal(t, 1, readTag(t, db, "race").count)
 	})
 
 	t.Run("an unknown update column is an error and changes nothing", func(t *testing.T) {
@@ -152,10 +159,76 @@ func TestUpsertOnDuplicateKey(t *testing.T) {
 		_, err := db.ExecContext(ctx, "INSERT INTO tags (code, label) VALUES ('bad', 'old')")
 		require.NoError(t, err)
 
-		err = repo.UpsertOnDuplicateKey(ctx, exec, &models.Tag{Code: "bad", Label: "new"}, "no_such_column")
+		rec := &recordingExec{Executor: exec}
+		err = repo.UpsertOnDuplicateKey(ctx, rec, &models.Tag{Code: "bad", Label: "new"}, "no_such_column")
 		require.Error(t, err)
+		assert.Empty(t, rec.queries, "rejected before any SQL")
+		err = repo.UpsertOnDuplicateKey(ctx, rec, &models.Tag{Code: "bad", Label: "new"}, "label` = 'x', `note")
+		require.Error(t, err)
+		assert.Empty(t, rec.queries)
 		assert.Equal(t, "old", readTag(t, db, "bad").label)
 	})
+
+	t.Run("a nil model is an error", func(t *testing.T) {
+		require.Error(t, repo.UpsertOnDuplicateKey(ctx, exec, nil))
+	})
+
+	t.Run("a CreatedAt the model has is kept", func(t *testing.T) {
+		defer deleteTags(t, db, "created")
+		_, err := db.ExecContext(ctx, "INSERT INTO tags (code, label, created_at) VALUES ('created', 'old', '2001-02-03 04:05:06')")
+		require.NoError(t, err)
+		ex := &models.Tag{}
+		require.NoError(t, db.QueryRowContext(ctx, "SELECT created_at FROM tags WHERE code = 'created'").Scan(&ex.CreatedAt))
+
+		m := &models.Tag{Code: "created", Label: "new", CreatedAt: ex.CreatedAt}
+		require.NoError(t, repo.UpsertOnDuplicateKey(ctx, exec, m))
+		assert.True(t, ex.CreatedAt.Equal(m.CreatedAt), "created_at %v, want %v", m.CreatedAt, ex.CreatedAt)
+		assert.Equal(t, "new", m.Label)
+	})
+}
+
+func TestUpsertOnDuplicateKey_KeyWithoutAutoIncrement(t *testing.T) {
+	db, err := dbMain.Conn()
+	require.NoError(t, err)
+
+	ctx := context.Background()
+	exec := bob.NewDB(db)
+	repo := NewBaseRepoOf[int32](db, models.Codes, models.Codes.Columns.ID, scan.StructMapper[*models.Code](), dbinfo.Codes)
+	defer func() {
+		_, err := db.ExecContext(context.Background(), "DELETE FROM codes WHERE id = 42")
+		require.NoError(t, err)
+	}()
+
+	m := &models.Code{ID: 42, Label: "a"}
+	require.NoError(t, repo.UpsertOnDuplicateKey(ctx, exec, m))
+	assert.Equal(t, int32(42), m.ID)
+	assert.Equal(t, "a", m.Label)
+
+	m = &models.Code{ID: 42, Label: "b"}
+	require.NoError(t, repo.UpsertOnDuplicateKey(ctx, exec, m))
+	assert.Equal(t, int32(42), m.ID)
+	assert.Equal(t, "b", m.Label)
+}
+
+func TestUpsertOnDuplicateKey_Uint64AboveMaxInt64(t *testing.T) {
+	db, err := dbMain.Conn()
+	require.NoError(t, err)
+
+	ctx := context.Background()
+	exec := bob.NewDB(db)
+	repo := newCounterRepo(db)
+	id := types.Uint64(math.MaxInt64 + 40)
+	_, err = db.ExecContext(ctx, "INSERT INTO counters (id, name) VALUES (?, 'old')", uint64(id))
+	require.NoError(t, err)
+	defer func() {
+		_, err := db.ExecContext(context.Background(), "DELETE FROM counters WHERE id = ?", uint64(id))
+		require.NoError(t, err)
+	}()
+
+	m := &models.Counter{ID: id, Name: "new"}
+	require.NoError(t, repo.UpsertOnDuplicateKey(ctx, exec, m, "name"))
+	assert.Equal(t, id, m.ID)
+	assert.Equal(t, "new", m.Name)
 }
 
 func TestSetterColumns(t *testing.T) {
