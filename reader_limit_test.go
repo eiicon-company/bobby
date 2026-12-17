@@ -3,6 +3,7 @@ package bobby
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"strings"
 	"testing"
 
@@ -57,4 +58,46 @@ func TestBaseReader_FindBy_LimitsToOneRow(t *testing.T) {
 
 	require.Len(t, exec.queries, 1)
 	assert.True(t, strings.HasSuffix(strings.TrimSpace(exec.queries[0]), "LIMIT 1"), "query: %s", exec.queries[0])
+}
+
+func TestBaseReader_FindBy_KeepsOrderAndNoRows(t *testing.T) {
+	db, err := dbMain.Conn()
+	require.NoError(t, err)
+
+	ctx := context.Background()
+	startID := 90100
+	count := 10
+	defer cleanupBanners(t, db, makeIDRange(startID, count)...)
+
+	repo := newBannerRepo(newBannerRepoIn{Env: &testEnv{}, DB: db})
+	setupGeneratorTestData(t, db, bob.NewDB(db), repo, startID, count)
+
+	reader := NewBaseReader(db, models.Banners, models.Banners.Columns.ID, scan.StructMapper[*models.Banner]())
+	inRange := []SelMod{
+		sm.Where(models.Banners.Columns.ID.GTE(mysql.Arg(startID))),
+		sm.Where(models.Banners.Columns.ID.LT(mysql.Arg(startID + count))),
+	}
+
+	t.Run("the caller's order picks the row", func(t *testing.T) {
+		banner, err := reader.FindBy(ctx, bob.NewDB(db), inRange, sm.OrderBy(models.Banners.Columns.ID).Desc())
+		require.NoError(t, err)
+		assert.Equal(t, startID+count-1, int(banner.ID))
+	})
+
+	t.Run("the caller's limit is replaced by one row", func(t *testing.T) {
+		exec := &recordingExec{Executor: bob.NewDB(db)}
+		banner, err := reader.FindBy(ctx, exec, inRange, sm.Limit(0))
+		require.NoError(t, err)
+		assert.NotZero(t, banner.ID)
+		require.Len(t, exec.queries, 1)
+		assert.Equal(t, 1, strings.Count(exec.queries[0], "LIMIT"), "query: %s", exec.queries[0])
+	})
+
+	t.Run("no matching row returns sql.ErrNoRows", func(t *testing.T) {
+		_, err := reader.FindBy(ctx, bob.NewDB(db), []SelMod{
+			sm.Where(models.Banners.Columns.ID.EQ(mysql.Arg(startID + count + 1000))),
+		})
+		require.Error(t, err)
+		assert.True(t, errors.Is(err, sql.ErrNoRows), "err: %v", err)
+	})
 }

@@ -116,7 +116,9 @@ func (b *baseReader[T, S]) FindBy(ctx context.Context, tx bob.Executor, where []
 	mods := append([]SelMod{}, where...)
 	mods = append(mods, loads...)
 	// One() adds no LIMIT, and the driver reads every remaining matching row
-	// when the rows are closed, so ask the database for one row only.
+	// when the rows are closed, so ask the database for one row only. The
+	// limit goes last and replaces any limit the caller passed, as SQLBoiler's
+	// One() does, so a locking read locks what it did under SQLBoiler.
 	mods = append(mods, sm.Limit(1))
 
 	r, err := b.table.Query(mods...).One(ctx, tx)
