@@ -95,11 +95,12 @@ func TestBaseReader_FindBy_KeepsOrderAndNoRows(t *testing.T) {
 	})
 
 	t.Run("a set operation is limited after it is combined", func(t *testing.T) {
-		// The first query matches the whole range and the INTERSECT keeps only
-		// the last row; limiting the first query alone would leave no row.
+		// The first query matches the whole range in ascending order and the
+		// INTERSECT keeps only the last row; limiting the first query alone
+		// would keep the first row and leave no row after the INTERSECT.
 		exec := &recordingExec{Executor: bob.NewDB(db)}
 		last := models.Banners.Query(sm.Where(models.Banners.Columns.ID.EQ(mysql.Arg(startID + count - 1))))
-		banner, err := reader.FindBy(ctx, exec, inRange, sm.Intersect(last))
+		banner, err := reader.FindBy(ctx, exec, inRange, sm.OrderBy(models.Banners.Columns.ID).Asc(), sm.Intersect(last))
 		require.NoError(t, err)
 		assert.Equal(t, startID+count-1, int(banner.ID))
 		require.Len(t, exec.queries, 1)
