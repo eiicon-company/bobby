@@ -349,6 +349,9 @@ func buildSetterForCreateWith[T BaseModel[TSet], TSet BaseSetter[T]](model T, in
 	for i := 0; i < modelVal.NumField(); i++ {
 		field := modelVal.Type().Field(i)
 		forced := opts.writeZeroBools && field.IsExported() && field.Type.Kind() == reflect.Bool
+		if opts.writeTimestamps && isTimestampField(field) {
+			forced = true
+		}
 		if !forced && shouldSkipFieldForCreate(field, modelVal.Field(i), infos) {
 			continue
 		}
@@ -387,7 +390,12 @@ func buildSetterForUpdate[T BaseModel[TSet], TSet BaseSetter[T]](model T) TSet {
 // Create inserts a new record using generics without reflection or type assertions
 func (b *baseWriter[T, S, TSet, C, ID]) Create(ctx context.Context, tx bob.Executor, m T) error {
 	// Use generic setter builder following apirepo/base.go logic
-	setter := buildSetterForCreateWith[T, TSet](m, b.infos, b.opts)
+	opts := b.opts
+	if opts.appTimestamps {
+		stampTimestamps(m, time.Now().UTC())
+		opts.writeTimestamps = true
+	}
+	setter := buildSetterForCreateWith[T, TSet](m, b.infos, opts)
 
 	// Use the table's Insert method directly (no reflection, no type assertion)
 	insertQuery := b.table.Insert(setter)
@@ -635,4 +643,21 @@ func (b *baseWriter[T, S, TSet, C, ID]) Delete(ctx context.Context, tx bob.Execu
 	}
 
 	return nil
+}
+
+// isTimestampField reports whether field is a plain time.Time CreatedAt or
+// UpdatedAt.
+func isTimestampField(field reflect.StructField) bool {
+	return (field.Name == "CreatedAt" || field.Name == "UpdatedAt") && field.Type == reflect.TypeOf(time.Time{})
+}
+
+// stampTimestamps sets the model's zero CreatedAt and UpdatedAt to now.
+func stampTimestamps(model any, now time.Time) {
+	v := reflect.ValueOf(model).Elem()
+	for _, name := range []string{"CreatedAt", "UpdatedAt"} {
+		f := v.FieldByName(name)
+		if f.IsValid() && f.CanSet() && f.Type() == reflect.TypeOf(time.Time{}) && f.Interface().(time.Time).IsZero() {
+			f.Set(reflect.ValueOf(now))
+		}
+	}
 }

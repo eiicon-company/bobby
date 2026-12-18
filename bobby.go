@@ -46,6 +46,10 @@ type Option func(*options)
 
 type options struct {
 	writeZeroBools bool
+	appTimestamps  bool
+	// writeTimestamps is set by Create when appTimestamps is on: the setter
+	// then writes CreatedAt and UpdatedAt.
+	writeTimestamps bool
 }
 
 // WithZeroBools makes Create and UpsertOnDuplicateKey write every writable
@@ -55,6 +59,15 @@ type options struct {
 // bool columns behave as with this option.
 func WithZeroBools() Option {
 	return func(o *options) { o.writeZeroBools = true }
+}
+
+// WithAppTimestamps makes Create write the model's CreatedAt and UpdatedAt
+// (plain time.Time fields) instead of leaving them to the column defaults. A
+// zero one is first set to the current time in UTC; a set one is written as it
+// is. SQLBoiler's Insert behaves this way. Only Create is changed by this
+// option.
+func WithAppTimestamps() Option {
+	return func(o *options) { o.appTimestamps = true }
 }
 
 func buildOptions(opts []Option) options {
