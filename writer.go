@@ -487,7 +487,8 @@ func (b *baseWriter[T, S, TSet, C, ID]) UpsertLegacy(ctx context.Context, tx bob
 // of failing, which UpsertLegacy's read-then-write cannot promise. The write
 // is one statement; reading the row back is a second one.
 //
-// It inserts the columns Create would, plus CreatedAt when m has one, so a
+// It inserts the columns Create would without WithAppTimestamps, plus
+// CreatedAt when m has one, so a
 // re-saved model keeps it as with SQLBoiler. When the insert collides with
 // the primary key or a unique key, it sets each of updateColumns to the value
 // the insert would have written (VALUES(col); a column the insert left out
@@ -595,7 +596,8 @@ func isAutoIncrementPK[T any](col string) bool {
 }
 
 // keepCreatedAt sets the setter's CreatedAt from the model when the model has
-// a non-zero one, of any type; Create leaves CreatedAt to the database default.
+// a non-zero one, of any type; Create without WithAppTimestamps leaves
+// CreatedAt to the database default.
 func keepCreatedAt[T any, TSet any](m T, setter TSet) {
 	modelField := reflect.ValueOf(m).Elem().FieldByName("CreatedAt")
 	setterField := reflect.ValueOf(setter).Elem().FieldByName("CreatedAt")
