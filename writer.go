@@ -349,6 +349,9 @@ func buildSetterForCreateWith[T BaseModel[TSet], TSet BaseSetter[T]](model T, in
 	for i := 0; i < modelVal.NumField(); i++ {
 		field := modelVal.Type().Field(i)
 		forced := opts.writeZeroBools && field.IsExported() && field.Type.Kind() == reflect.Bool
+		if opts.writeTimestamps && isTimestampField(field) {
+			forced = true
+		}
 		if !forced && shouldSkipFieldForCreate(field, modelVal.Field(i), infos) {
 			continue
 		}
@@ -387,7 +390,12 @@ func buildSetterForUpdate[T BaseModel[TSet], TSet BaseSetter[T]](model T) TSet {
 // Create inserts a new record using generics without reflection or type assertions
 func (b *baseWriter[T, S, TSet, C, ID]) Create(ctx context.Context, tx bob.Executor, m T) error {
 	// Use generic setter builder following apirepo/base.go logic
-	setter := buildSetterForCreateWith[T, TSet](m, b.infos, b.opts)
+	opts := b.opts
+	if opts.appTimestamps {
+		stampTimestamps(m, time.Now().UTC())
+		opts.writeTimestamps = true
+	}
+	setter := buildSetterForCreateWith[T, TSet](m, b.infos, opts)
 
 	// Use the table's Insert method directly (no reflection, no type assertion)
 	insertQuery := b.table.Insert(setter)
@@ -479,7 +487,8 @@ func (b *baseWriter[T, S, TSet, C, ID]) UpsertLegacy(ctx context.Context, tx bob
 // of failing, which UpsertLegacy's read-then-write cannot promise. The write
 // is one statement; reading the row back is a second one.
 //
-// It inserts the columns Create would, plus CreatedAt when m has one, so a
+// It inserts the columns Create would without WithAppTimestamps, plus
+// CreatedAt when m has one, so a
 // re-saved model keeps it as with SQLBoiler. When the insert collides with
 // the primary key or a unique key, it sets each of updateColumns to the value
 // the insert would have written (VALUES(col); a column the insert left out
@@ -587,7 +596,8 @@ func isAutoIncrementPK[T any](col string) bool {
 }
 
 // keepCreatedAt sets the setter's CreatedAt from the model when the model has
-// a non-zero one, of any type; Create leaves CreatedAt to the database default.
+// a non-zero one, of any type; Create without WithAppTimestamps leaves
+// CreatedAt to the database default.
 func keepCreatedAt[T any, TSet any](m T, setter TSet) {
 	modelField := reflect.ValueOf(m).Elem().FieldByName("CreatedAt")
 	setterField := reflect.ValueOf(setter).Elem().FieldByName("CreatedAt")
@@ -635,4 +645,21 @@ func (b *baseWriter[T, S, TSet, C, ID]) Delete(ctx context.Context, tx bob.Execu
 	}
 
 	return nil
+}
+
+// isTimestampField reports whether field is a plain time.Time CreatedAt or
+// UpdatedAt.
+func isTimestampField(field reflect.StructField) bool {
+	return (field.Name == "CreatedAt" || field.Name == "UpdatedAt") && field.Type == reflect.TypeOf(time.Time{})
+}
+
+// stampTimestamps sets the model's zero CreatedAt and UpdatedAt to now.
+func stampTimestamps(model any, now time.Time) {
+	v := reflect.ValueOf(model).Elem()
+	for _, name := range []string{"CreatedAt", "UpdatedAt"} {
+		f := v.FieldByName(name)
+		if f.IsValid() && f.CanSet() && f.Type() == reflect.TypeOf(time.Time{}) && f.Interface().(time.Time).IsZero() {
+			f.Set(reflect.ValueOf(now))
+		}
+	}
 }

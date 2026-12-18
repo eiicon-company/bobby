@@ -106,6 +106,7 @@ Each named column gets the value the insert would have written (`VALUES(col)`); 
 Constructors take options after their arguments:
 
 - `WithZeroBools()`: `Create` and `UpsertOnDuplicateKey` write every writable plain `bool` field, `false` included (generated columns stay out). Without it a `false` bool whose column has a database default is left out, so a `DEFAULT 1` column becomes true. Use it for models that SQLBoiler wrote with `boil.Greylist` of their bool columns.
+- `WithAppTimestamps()`: `Create` writes the model's `CreatedAt` and `UpdatedAt` (plain `time.Time` fields) instead of leaving them to the column defaults, first setting a zero one to the current time in UTC. Without it both columns take their database default (`CURRENT_TIMESTAMP`), and a time the model holds is not written. `Upsert` and `UpsertLegacy` insert through `Create`, so they get it too; `UpsertOnDuplicateKey` and `Update` do not change. The time is sent in the connection's `loc`, so it is stored as the same instant only when `loc` matches the session's `time_zone`. Use it for models that SQLBoiler's `Insert` wrote, which set the two times from the application's clock.
 
 ```go
 repo := bobby.NewBaseRepoOf[types.Uint64](db, models.Users, models.Users.Columns.ID, scan.StructMapper[*models.User](), dbinfo.Users, bobby.WithZeroBools())
