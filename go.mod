@@ -5,7 +5,7 @@ go 1.26.0
 require (
 	github.com/aarondl/opt v0.0.0-20250607033636-982744e1bd65
 	github.com/eiicon-company/go-core v0.0.0-20250912053051-9521dee81d3e
-	github.com/getsentry/sentry-go v0.30.0
+	github.com/getsentry/sentry-go v0.50.1
 	github.com/gigawattio/metaflector v0.0.0-20180317191240-d098812229a0
 	github.com/go-sql-driver/mysql v1.10.2
 	github.com/spf13/cast v1.10.0
