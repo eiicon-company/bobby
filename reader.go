@@ -517,7 +517,7 @@ func (b *baseReader[T, S, ID]) eachBatchByID(ctx context.Context, tx bob.Executo
 // A loader gets the batch's slice, as with All, not each row. A ThenLoad thus
 // runs one query per batch, on a second connection while the cursor is open. In
 // a transaction, which has only one, it fails for more than one batch; in a
-// pool it waits for a free connection, forever if the open cursors hold all. Use
+// pool it waits for a free connection, until ctx ends if open cursors hold all. Use
 // Generator there. A Preload shares its related models within a batch only. A
 // Preload with a nested ThenLoad is an error; use GeneratorByID for it. One in
 // the mods of a ThenLoad is not detected.
@@ -620,9 +620,12 @@ func (b *baseReader[T, S, ID]) eachBatchByCursor(ctx context.Context, tx bob.Exe
 		}
 		rows = append(rows, row)
 	}
-	// Next has closed the rows, so the last batch holds no connection. A full
-	// batch is sent even if reading past it failed.
+	// Free the connection before the last batch loads. A full batch is sent even
+	// if reading past it failed.
 	readErr := cursor.Err()
+	if err := cursor.Close(); readErr == nil {
+		readErr = err
+	}
 	if len(rows) == 0 || (readErr != nil && len(rows) < GeneratorBatchSize) {
 		return readErr
 	}
