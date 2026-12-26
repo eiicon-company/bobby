@@ -359,9 +359,9 @@ func (b *baseReader[T, S, ID]) Exists(ctx context.Context, tx bob.Executor, id I
 // base must only filter, and loads only load: an ORDER BY, LIMIT, OFFSET or
 // set operation in them would break the paging and is an error. They are
 // checked as applied to the query; a contextual mod or a query hook that
-// changes the query when it is built is not checked and must not page it.
-// Each WHERE condition they add is put in parentheses before the ID condition
-// is added, so a raw "a OR b" stays one condition. The model's ID field must
+// changes the query when it is built is not checked and must not page it or
+// add a raw "a OR b". Each WHERE condition base and loads add is put in
+// parentheses, so theirs stays one condition. The model's ID field must
 // hold the id column. A join that returns one ID on several rows can lose that
 // ID's rows past a batch boundary, since the next batch starts after that ID.
 //
@@ -370,7 +370,8 @@ func (b *baseReader[T, S, ID]) Exists(ctx context.Context, tx bob.Executor, id I
 // mods of a ThenLoad is not detected.
 //
 // No empty batch is sent. An error, ctx's included, is the last item before
-// the channel closes. A consumer that stops reading must cancel ctx.
+// the channel closes; when ctx ends, it replaces a batch not yet received. A
+// consumer that stops reading must cancel ctx.
 func (b *baseReader[T, S, ID]) Generator(ctx context.Context, tx bob.Executor, base []SelMod, loads ...SelMod) chan *BaseGenerator[S] {
 	ch := make(chan *BaseGenerator[S], 1)
 
@@ -380,7 +381,7 @@ func (b *baseReader[T, S, ID]) Generator(ctx context.Context, tx bob.Executor, b
 			defer generatorDone()
 		}
 
-		err := b.eachBatchByID(ctx, tx, base, func() []SelMod { return loads }, false, func(rows S) bool {
+		err := b.eachBatchByID(ctx, tx, base, func() []SelMod { return loads }, false, nil, func(rows S) bool {
 			return len(rows) == 0 || sendBatch(ctx, ch, rows)
 		})
 		if err == nil {
@@ -411,8 +412,7 @@ func (b *baseReader[T, S, ID]) GeneratorByID(ctx context.Context, tx bob.Executo
 			defer generatorDone()
 		}
 
-		base := append(append([]SelMod{}, base...), sm.Where(b.idColumn.GT(mysql.Arg(-1))))
-		err := b.eachBatchByID(ctx, tx, base, loads, true, func(rows S) bool {
+		err := b.eachBatchByID(ctx, tx, base, loads, true, mysql.Arg(-1), func(rows S) bool {
 			return sendBatch(ctx, ch, rows)
 		})
 		if err != nil && ctx.Err() == nil {
@@ -429,7 +429,8 @@ func (b *baseReader[T, S, ID]) GeneratorByID(ctx context.Context, tx bob.Executo
 // eachBatchByID calls yield with each batch of rows in ascending ID order,
 // until yield returns false. The next ID is read before yield, so the consumer
 // may change the rows. freshLoads tells that loads builds new mods per call.
-func (b *baseReader[T, S, ID]) eachBatchByID(ctx context.Context, tx bob.Executor, base []SelMod, loads func() []SelMod, freshLoads bool, yield func(S) bool) error {
+// after, unless nil, is the ID the first batch starts after.
+func (b *baseReader[T, S, ID]) eachBatchByID(ctx context.Context, tx bob.Executor, base []SelMod, loads func() []SelMod, freshLoads bool, after bob.Expression, yield func(S) bool) error {
 	if !hasIDField[T]() {
 		var zero T
 		return xerrors.Errorf("%T has no integer ID field to page by", zero)
@@ -466,8 +467,8 @@ func (b *baseReader[T, S, ID]) eachBatchByID(ctx context.Context, tx bob.Executo
 			mods = append(mods, loads()...)
 		}
 		mods = append(mods, guard)
-		if !first {
-			mods = append(mods, sm.Where(b.idColumn.GT(mysql.Arg(last))))
+		if after != nil {
+			mods = append(mods, sm.Where(b.idColumn.GT(after)))
 		}
 		mods = append(mods, sm.OrderBy(b.idColumn.String()).Asc(), sm.Limit(GeneratorBatchSize))
 
@@ -491,7 +492,7 @@ func (b *baseReader[T, S, ID]) eachBatchByID(ctx context.Context, tx bob.Executo
 			if err != nil {
 				return xerrors.Errorf("last ID: %w", err)
 			}
-			last = next
+			last, after = next, mysql.Arg(next)
 		}
 
 		if !yield(rows) || !full {
@@ -504,7 +505,7 @@ func (b *baseReader[T, S, ID]) eachBatchByID(ctx context.Context, tx bob.Executo
 // Uses a single SQL query with cursor-based streaming (memory efficient but requires long-lived connection)
 //
 // WARNING: May cause "invalid connection" errors for very large datasets due to connection timeout:
-// the server ends the query when the consumer reads slower than its net_write_timeout allows.
+// the server ends the query when rows it has yet to send wait longer than its net_write_timeout.
 // Prefer Generator() for long-running batch operations.
 //
 // This implementation:
@@ -513,14 +514,17 @@ func (b *baseReader[T, S, ID]) eachBatchByID(ctx context.Context, tx bob.Executo
 // 3. Sends them in batches of GeneratorBatchSize; no empty batch is sent
 // 4. Respects context cancellation
 //
-// A ThenLoad runs one query per batch, on a second connection while the cursor
-// is open. In a transaction, which has only one, it fails unless all rows fit in
-// one batch; with a pool of one connection it waits until ctx ends. Use
-// Generator there. A Preload shares its related models within a batch only.
-// A Preload with a nested ThenLoad is an error; use GeneratorByID for it.
+// A loader gets the batch's slice, as with All, not each row. A ThenLoad thus
+// runs one query per batch, on a second connection while the cursor is open. In
+// a transaction, which has only one, it fails from GeneratorBatchSize rows on;
+// with no free connection in the pool it waits for one until ctx ends. Use
+// Generator there. A Preload shares its related models within a batch only. A
+// Preload with a nested ThenLoad is an error; use GeneratorByID for it. One in
+// the mods of a ThenLoad is not detected.
 //
 // An error, ctx's included, is the last item before the channel closes; rows
-// read since the last full batch are then not sent. A consumer that stops
+// read since the last full batch are then not sent, and when ctx ends the error
+// replaces a batch not yet received. A consumer that stops
 // reading must cancel ctx, or the connection stays held.
 func (b *baseReader[T, S, ID]) StreamingGenerator(ctx context.Context, tx bob.Executor, base []SelMod, loads ...SelMod) chan *BaseGenerator[S] {
 	ch := make(chan *BaseGenerator[S], 1)
@@ -603,6 +607,11 @@ func (b *baseReader[T, S, ID]) eachBatchByCursor(ctx context.Context, tx bob.Exe
 
 	rows := make(S, 0, GeneratorBatchSize)
 	for cursor.Next() {
+		row, err := cursor.Get()
+		if err != nil {
+			return err
+		}
+		rows = append(rows, row)
 		if len(rows) == GeneratorBatchSize {
 			if ok, err := send(rows); !ok || err != nil {
 				return err
@@ -610,11 +619,6 @@ func (b *baseReader[T, S, ID]) eachBatchByCursor(ctx context.Context, tx bob.Exe
 			rows = make(S, 0, GeneratorBatchSize)
 			restart()
 		}
-		row, err := cursor.Get()
-		if err != nil {
-			return err
-		}
-		rows = append(rows, row)
 	}
 	// Next has closed the rows, so the last batch holds no connection.
 	if err := cursor.Err(); err != nil || len(rows) == 0 {

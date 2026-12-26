@@ -12,6 +12,7 @@ import (
 
 	"github.com/stephenafamo/bob"
 	"github.com/stephenafamo/bob/dialect/mysql"
+	"github.com/stephenafamo/bob/dialect/mysql/dialect"
 	"github.com/stephenafamo/bob/dialect/mysql/sm"
 	"github.com/stephenafamo/scan"
 	"github.com/stretchr/testify/assert"
@@ -123,9 +124,13 @@ func TestGenerators_Batches(t *testing.T) {
 			for name, generate := range bannerGenerators {
 				t.Run(name, func(t *testing.T) {
 					rec := &recordingExec{Executor: bob.NewDB(db)}
+					base := bannerRange(startID, tc.count)
+					if name == "StreamingGenerator" {
+						base = append(base, sm.OrderBy(models.Banners.Columns.ID).Asc())
+					}
 					var sizes []int
 					var ids []int32
-					for g := range generate(newBannerReader(db), context.Background(), rec, bannerRange(startID, tc.count)) {
+					for g := range generate(newBannerReader(db), context.Background(), rec, base) {
 						require.NoError(t, g.Err)
 						sizes = append(sizes, len(g.Rows))
 						for _, r := range g.Rows {
@@ -544,4 +549,62 @@ func TestStreamingGenerator_RowHook(t *testing.T) {
 		}
 	}
 	assert.Equal(t, count, total)
+}
+
+// brokenRowsExec returns rows that fail after the first n.
+type brokenRowsExec struct {
+	bob.Executor
+	n   int
+	err error
+}
+
+type brokenRows struct {
+	scan.Rows
+	left int
+	err  error
+}
+
+func (e brokenRowsExec) QueryContext(ctx context.Context, query string, args ...any) (scan.Rows, error) {
+	rows, err := e.Executor.QueryContext(ctx, query, args...)
+	return &brokenRows{Rows: rows, left: e.n, err: e.err}, err
+}
+
+func (r *brokenRows) Next() bool {
+	r.left--
+	return r.left >= 0 && r.Rows.Next()
+}
+
+func (r *brokenRows) Err() error { return r.err }
+
+func TestStreamingGenerator_ErrorAfterFullBatch(t *testing.T) {
+	db, err := dbMain.Conn()
+	require.NoError(t, err)
+
+	const startID, count = 330000, 1500
+	insertBanners(t, db, startID, count)
+	defer deleteBannerRange(t, db, startID, count)
+
+	exec := brokenRowsExec{Executor: bob.NewDB(db), n: 1000, err: errors.New("lost")}
+	var got []*BaseGenerator[models.BannerSlice]
+	for g := range newBannerReader(db).StreamingGenerator(context.Background(), exec, bannerRange(startID, count)) {
+		got = append(got, g)
+	}
+	require.Len(t, got, 2)
+	assert.Len(t, got[0].Rows, 1000, "a full batch is sent before the next row is read")
+	assert.ErrorIs(t, got[1].Err, exec.err)
+}
+
+func TestBaseReader_GeneratorByID_StartsAfterLoads(t *testing.T) {
+	db, err := dbMain.Conn()
+	require.NoError(t, err)
+
+	rec := &recordingExec{Executor: bob.NewDB(db)}
+	replaceWhere := func() []SelMod {
+		return []SelMod{bob.ModFunc[*dialect.SelectQuery](func(q *dialect.SelectQuery) { q.Where.Conditions = nil })}
+	}
+	for g := range newBannerReader(db).GeneratorByID(context.Background(), rec, bannerRange(340000, 1), replaceWhere) {
+		require.NoError(t, g.Err)
+	}
+	require.NotEmpty(t, rec.queries)
+	assert.Contains(t, rec.queries[0], "`banners`.`id` > ?", "loads cannot drop the first batch's lower bound")
 }
