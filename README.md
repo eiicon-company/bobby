@@ -121,7 +121,7 @@ Both generators send batches of `GeneratorBatchSize` (1000) rows on a channel:
 | Queries | one per batch: `WHERE id > <last ID> ORDER BY id LIMIT 1000` | one for all rows |
 | Connection | none held between batches | one held until the last row is read |
 | Order | ascending ID | the order the base mods give |
-| Slow consumer | no limit | the server ends the query when rows it has yet to send wait longer than `net_write_timeout` |
+| Slow consumer | no limit | the server ends the query when it blocks the server's writes longer than `net_write_timeout` |
 
 Prefer `Generator` for long-running batch operations.
 
@@ -139,9 +139,9 @@ for g := range users.Generator(ctx, exec, nil, models.SelectThenLoad.User.Posts(
 }
 ```
 
-- No empty batch is sent. An error, that of `ctx` included, is the last item; when `ctx` ends, it replaces a batch not yet received. A consumer that stops reading must cancel `ctx`, or the goroutine (and the cursor's connection) stays.
+- No empty batch is sent. An error, that of `ctx` included, is the last item; when `ctx` ends, it may replace a batch not yet received. A consumer that stops reading must cancel `ctx`, or the goroutine (and the cursor's connection) stays.
 - For `Generator`, the base mods must only filter, and the loads only load: an `ORDER BY`, `LIMIT`, `OFFSET` or set operation in them is an error. They are checked as applied to the query; contextual mods and query hooks that change the query when it is built are not checked and must not page it or add a raw `a OR b`. Each `WHERE` condition of the base mods and loads is put in parentheses. The model's `ID` field must hold the id column. A join that returns one ID on several rows can lose that ID's rows past a batch boundary, since the next batch starts after that ID.
-- A `Preload` joins into the query; a `ThenLoad` runs its own query for each batch. With `StreamingGenerator` that query needs a second connection while the cursor is open: from 1000 rows on it fails in a transaction, and it waits until `ctx` ends if the pool has no free one.
+- A `Preload` joins into the query; a `ThenLoad` runs its own query for each batch. With `StreamingGenerator` that query needs a second connection while the cursor is open: in a transaction it fails for more than one batch, and in a pool it waits for a free one, until `ctx` ends if the open cursors hold them all.
 - A `Preload` with a nested `ThenLoad` keeps the models it loaded and must not be reused, so both generators reject it (one in the mods of a `ThenLoad` is not detected). `GeneratorByID` takes a function that builds the loads for each batch instead. It pages as `Generator` does, but reads only IDs above -1, also sends an empty last batch when the row count is 0 or a multiple of 1000, and closes the channel without an error when `ctx` ends.
 
 ## License

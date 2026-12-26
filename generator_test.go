@@ -495,7 +495,7 @@ func TestGenerators_ThenLoadInTransaction(t *testing.T) {
 	const startID, count = 120000, 1500
 	insertPlans(t, db, startID, count)
 
-	run := func(t *testing.T, name string) (rows int, last error) {
+	run := func(t *testing.T, name string, count int) (rows int, last error) {
 		tx, err := db.BeginTx(ctx, nil)
 		require.NoError(t, err)
 		defer tx.Rollback() //nolint:errcheck // read only
@@ -508,14 +508,19 @@ func TestGenerators_ThenLoadInTransaction(t *testing.T) {
 	}
 
 	t.Run("Generator", func(t *testing.T) {
-		rows, err := run(t, "Generator")
+		rows, err := run(t, "Generator", count)
 		require.NoError(t, err)
 		assert.Equal(t, count, rows)
 	})
 	t.Run("StreamingGenerator", func(t *testing.T) {
-		rows, err := run(t, "StreamingGenerator")
+		rows, err := run(t, "StreamingGenerator", count)
 		assert.Error(t, err, "the cursor holds the transaction's only connection")
 		assert.Zero(t, rows)
+	})
+	t.Run("StreamingGenerator, exactly one batch", func(t *testing.T) {
+		rows, err := run(t, "StreamingGenerator", GeneratorBatchSize)
+		require.NoError(t, err, "the cursor is closed before the last batch loads")
+		assert.Equal(t, GeneratorBatchSize, rows)
 	})
 }
 
@@ -590,7 +595,7 @@ func TestStreamingGenerator_ErrorAfterFullBatch(t *testing.T) {
 		got = append(got, g)
 	}
 	require.Len(t, got, 2)
-	assert.Len(t, got[0].Rows, 1000, "a full batch is sent before the next row is read")
+	assert.Len(t, got[0].Rows, 1000, "a full batch is sent although reading past it failed")
 	assert.ErrorIs(t, got[1].Err, exec.err)
 }
 

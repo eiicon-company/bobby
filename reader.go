@@ -370,7 +370,7 @@ func (b *baseReader[T, S, ID]) Exists(ctx context.Context, tx bob.Executor, id I
 // mods of a ThenLoad is not detected.
 //
 // No empty batch is sent. An error, ctx's included, is the last item before
-// the channel closes; when ctx ends, it replaces a batch not yet received. A
+// the channel closes; when ctx ends, it may replace a batch not yet received. A
 // consumer that stops reading must cancel ctx.
 func (b *baseReader[T, S, ID]) Generator(ctx context.Context, tx bob.Executor, base []SelMod, loads ...SelMod) chan *BaseGenerator[S] {
 	ch := make(chan *BaseGenerator[S], 1)
@@ -505,7 +505,7 @@ func (b *baseReader[T, S, ID]) eachBatchByID(ctx context.Context, tx bob.Executo
 // Uses a single SQL query with cursor-based streaming (memory efficient but requires long-lived connection)
 //
 // WARNING: May cause "invalid connection" errors for very large datasets due to connection timeout:
-// the server ends the query when rows it has yet to send wait longer than its net_write_timeout.
+// the server ends the query when a slow consumer blocks its writes longer than net_write_timeout.
 // Prefer Generator() for long-running batch operations.
 //
 // This implementation:
@@ -516,15 +516,15 @@ func (b *baseReader[T, S, ID]) eachBatchByID(ctx context.Context, tx bob.Executo
 //
 // A loader gets the batch's slice, as with All, not each row. A ThenLoad thus
 // runs one query per batch, on a second connection while the cursor is open. In
-// a transaction, which has only one, it fails from GeneratorBatchSize rows on;
-// with no free connection in the pool it waits for one until ctx ends. Use
+// a transaction, which has only one, it fails for more than one batch; in a
+// pool it waits for a free connection, forever if the open cursors hold all. Use
 // Generator there. A Preload shares its related models within a batch only. A
 // Preload with a nested ThenLoad is an error; use GeneratorByID for it. One in
 // the mods of a ThenLoad is not detected.
 //
 // An error, ctx's included, is the last item before the channel closes; rows
 // read since the last full batch are then not sent, and when ctx ends the error
-// replaces a batch not yet received. A consumer that stops
+// may replace a batch not yet received. A consumer that stops
 // reading must cancel ctx, or the connection stays held.
 func (b *baseReader[T, S, ID]) StreamingGenerator(ctx context.Context, tx bob.Executor, base []SelMod, loads ...SelMod) chan *BaseGenerator[S] {
 	ch := make(chan *BaseGenerator[S], 1)
@@ -607,11 +607,6 @@ func (b *baseReader[T, S, ID]) eachBatchByCursor(ctx context.Context, tx bob.Exe
 
 	rows := make(S, 0, GeneratorBatchSize)
 	for cursor.Next() {
-		row, err := cursor.Get()
-		if err != nil {
-			return err
-		}
-		rows = append(rows, row)
 		if len(rows) == GeneratorBatchSize {
 			if ok, err := send(rows); !ok || err != nil {
 				return err
@@ -619,13 +614,22 @@ func (b *baseReader[T, S, ID]) eachBatchByCursor(ctx context.Context, tx bob.Exe
 			rows = make(S, 0, GeneratorBatchSize)
 			restart()
 		}
+		row, err := cursor.Get()
+		if err != nil {
+			return err
+		}
+		rows = append(rows, row)
 	}
-	// Next has closed the rows, so the last batch holds no connection.
-	if err := cursor.Err(); err != nil || len(rows) == 0 {
+	// Next has closed the rows, so the last batch holds no connection. A full
+	// batch is sent even if reading past it failed.
+	readErr := cursor.Err()
+	if len(rows) == 0 || (readErr != nil && len(rows) < GeneratorBatchSize) {
+		return readErr
+	}
+	if ok, err := send(rows); !ok || err != nil {
 		return err
 	}
-	_, err = send(rows)
-	return err
+	return readErr
 }
 
 // sendBatch sends rows and reports whether it did before ctx ended.
