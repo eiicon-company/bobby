@@ -68,7 +68,7 @@ func setupGeneratorTestData(t *testing.T, _ *sql.DB, exec bob.Executor, repo Ban
 	}
 }
 
-func TestBaseReader_Generator_SmallDataset(t *testing.T) {
+func TestBaseReader_StreamingGenerator_SmallDataset(t *testing.T) {
 	db, err := dbMain.Conn()
 	require.NoError(t, err)
 
@@ -97,8 +97,8 @@ func TestBaseReader_Generator_SmallDataset(t *testing.T) {
 		scan.StructMapper[*models.Banner](),
 	)
 
-	// Test Generator
-	ch := reader.Generator(ctx, exec, []SelMod{
+	// Test StreamingGenerator
+	ch := reader.StreamingGenerator(ctx, exec, []SelMod{
 		sm.Where(models.Banners.Columns.ID.GTE(mysql.Arg(startID))),
 		sm.Where(models.Banners.Columns.ID.LT(mysql.Arg(startID + count))),
 		sm.OrderBy(models.Banners.Columns.ID.String()).Asc(),
@@ -108,7 +108,7 @@ func TestBaseReader_Generator_SmallDataset(t *testing.T) {
 	var allBanners models.BannerSlice
 	var batchCount int
 	for gen := range ch {
-		require.NoError(t, gen.Err, "Generator should not return error")
+		require.NoError(t, gen.Err, "StreamingGenerator should not return error")
 		allBanners = append(allBanners, gen.Rows...)
 		batchCount++
 	}
@@ -123,7 +123,7 @@ func TestBaseReader_Generator_SmallDataset(t *testing.T) {
 	}
 }
 
-func TestBaseReader_Generator_LargeDataset(t *testing.T) {
+func TestBaseReader_StreamingGenerator_LargeDataset(t *testing.T) {
 	db, err := dbMain.Conn()
 	require.NoError(t, err)
 
@@ -152,8 +152,8 @@ func TestBaseReader_Generator_LargeDataset(t *testing.T) {
 		scan.StructMapper[*models.Banner](),
 	)
 
-	// Test Generator
-	ch := reader.Generator(ctx, exec, []SelMod{
+	// Test StreamingGenerator
+	ch := reader.StreamingGenerator(ctx, exec, []SelMod{
 		sm.Where(models.Banners.Columns.ID.GTE(mysql.Arg(startID))),
 		sm.Where(models.Banners.Columns.ID.LT(mysql.Arg(startID + count))),
 		sm.OrderBy(models.Banners.Columns.ID.String()).Asc(),
@@ -163,7 +163,7 @@ func TestBaseReader_Generator_LargeDataset(t *testing.T) {
 	var allBanners models.BannerSlice
 	var batchSizes []int
 	for gen := range ch {
-		require.NoError(t, gen.Err, "Generator should not return error")
+		require.NoError(t, gen.Err, "StreamingGenerator should not return error")
 		batchSizes = append(batchSizes, len(gen.Rows))
 		allBanners = append(allBanners, gen.Rows...)
 	}
@@ -183,7 +183,7 @@ func TestBaseReader_Generator_LargeDataset(t *testing.T) {
 	}
 }
 
-func TestBaseReader_Generator_ContextCancellation(t *testing.T) {
+func TestBaseReader_StreamingGenerator_ContextCancellation(t *testing.T) {
 	db, err := dbMain.Conn()
 	require.NoError(t, err)
 
@@ -215,8 +215,8 @@ func TestBaseReader_Generator_ContextCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// Test Generator
-	ch := reader.Generator(ctx, exec, []SelMod{
+	// Test StreamingGenerator
+	ch := reader.StreamingGenerator(ctx, exec, []SelMod{
 		sm.Where(models.Banners.Columns.ID.GTE(mysql.Arg(startID))),
 		sm.Where(models.Banners.Columns.ID.LT(mysql.Arg(startID + count))),
 		sm.OrderBy(models.Banners.Columns.ID.String()).Asc(),
@@ -254,7 +254,7 @@ func TestBaseReader_Generator_ContextCancellation(t *testing.T) {
 	}
 }
 
-func TestBaseReader_Generator_EmptyDataset(t *testing.T) {
+func TestBaseReader_StreamingGenerator_EmptyDataset(t *testing.T) {
 	db, err := dbMain.Conn()
 	require.NoError(t, err)
 
@@ -273,8 +273,8 @@ func TestBaseReader_Generator_EmptyDataset(t *testing.T) {
 		scan.StructMapper[*models.Banner](),
 	)
 
-	// Test Generator with no data
-	ch := reader.Generator(ctx, exec, []SelMod{
+	// Test StreamingGenerator with no data
+	ch := reader.StreamingGenerator(ctx, exec, []SelMod{
 		sm.Where(models.Banners.Columns.ID.GTE(mysql.Arg(startID))),
 		sm.Where(models.Banners.Columns.ID.LT(mysql.Arg(startID + count))),
 		sm.OrderBy(models.Banners.Columns.ID.String()).Asc(),
@@ -296,7 +296,7 @@ func TestBaseReader_Generator_EmptyDataset(t *testing.T) {
 	assert.Len(t, allBanners, 0, "Should receive no banners")
 }
 
-func TestBaseReader_Generator_WithConditions(t *testing.T) {
+func TestBaseReader_StreamingGenerator_WithConditions(t *testing.T) {
 	db, err := dbMain.Conn()
 	require.NoError(t, err)
 
@@ -335,8 +335,8 @@ func TestBaseReader_Generator_WithConditions(t *testing.T) {
 		scan.StructMapper[*models.Banner](),
 	)
 
-	// Test Generator with state filter (BS_1 only)
-	ch := reader.Generator(ctx, exec, []SelMod{
+	// Test StreamingGenerator with state filter (BS_1 only)
+	ch := reader.StreamingGenerator(ctx, exec, []SelMod{
 		sm.Where(models.Banners.Columns.ID.GTE(mysql.Arg(startID))),
 		sm.Where(models.Banners.Columns.ID.LT(mysql.Arg(startID + count))),
 		sm.Where(models.Banners.Columns.State.EQ(mysql.Arg(enums.BannersStateBS1))),
@@ -346,7 +346,7 @@ func TestBaseReader_Generator_WithConditions(t *testing.T) {
 	// Collect all results
 	var allBanners models.BannerSlice
 	for gen := range ch {
-		require.NoError(t, gen.Err, "Generator should not return error")
+		require.NoError(t, gen.Err, "StreamingGenerator should not return error")
 		allBanners = append(allBanners, gen.Rows...)
 	}
 

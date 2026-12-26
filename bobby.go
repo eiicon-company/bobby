@@ -92,8 +92,7 @@ type BaseModel[TSet any] interface {
 	Reload(context.Context, bob.Executor) error
 }
 
-// BaseGenerator is used as channel result for streaming large datasets
-// This matches the apirepo.BaseGenerator pattern but uses Bob ORM's Cursor for efficient streaming
+// BaseGenerator is one item of a generator's channel: a batch of rows or an error
 type BaseGenerator[S any] struct {
 	Rows S     // Batch of rows (typically 1000 rows per batch)
 	Err  error // Error if any occurred during generation
