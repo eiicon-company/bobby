@@ -114,14 +114,22 @@ repo := bobby.NewBaseRepoOf[types.Uint64](db, models.Users, models.Users.Columns
 
 ## Streaming many rows
 
-`Generator` streams the matching rows through one query and a cursor, holding one connection until the stream ends. `GeneratorByID` reads them in ascending ID order, one query of `GeneratorBatchSize` (1000) rows at a time (`WHERE id > <last ID> ORDER BY id LIMIT 1000`, `id > -1` for the first batch), so no pooled connection is held between batches:
+Both generators send batches of `GeneratorBatchSize` (1000) rows on a channel:
+
+| | `Generator` | `StreamingGenerator` |
+|---|---|---|
+| Queries | one per batch: `WHERE id > <last ID> ORDER BY id LIMIT 1000` | one for all rows |
+| Connection | none held between batches | one held until the last row is read |
+| Order | ascending ID | the order the base mods give |
+| Slow consumer | no limit | the server ends the query when its `net_write_timeout` passes |
+
+Prefer `Generator` for long-running batch operations.
 
 ```go
 ctx, cancel := context.WithCancel(ctx)
 defer cancel() // lets the generator stop when the loop returns early
 
-loads := func() []bobby.SelMod { return nil } // or eager loads, built fresh for each batch
-for g := range users.GeneratorByID(ctx, exec, nil, loads) {
+for g := range users.Generator(ctx, exec, nil, models.SelectThenLoad.User.Posts()) {
 	if g.Err != nil {
 		return g.Err
 	}
@@ -131,9 +139,10 @@ for g := range users.GeneratorByID(ctx, exec, nil, loads) {
 }
 ```
 
-- The base mods must only filter, and `loads` only load: an `ORDER BY`, `LIMIT`, `OFFSET` or set operation in them is an error. They are checked as applied to the query; contextual mods and query hooks that change the query when it is built are not checked and must not page it. Each `WHERE` condition is put in parentheses before the ID condition is added. The model's `ID` field must hold the id column. A join that returns one ID on several rows can lose that ID's rows past a batch boundary, since the next batch starts after that ID.
-- `loads` is called for each batch. A bob `Preload` with a nested `ThenLoad` keeps the models it loaded, so build such mods fresh rather than reusing one value. A `Preload` joins into the batch query; a `ThenLoad` runs its own query for each non-empty batch.
-- Every batch is sent, including an empty last one when the row count is 0 or a multiple of 1000. A consumer that stops reading must cancel `ctx`; the generator then stops and closes the channel without an error.
+- No empty batch is sent. An error, that of `ctx` included, is the last item. A consumer that stops reading must cancel `ctx`, or the goroutine (and the cursor's connection) stays.
+- For `Generator`, the base mods must only filter, and the loads only load: an `ORDER BY`, `LIMIT`, `OFFSET` or set operation in them is an error. They are checked as applied to the query; contextual mods and query hooks that change the query when it is built are not checked and must not page it. Each `WHERE` condition is put in parentheses before the ID condition is added. The model's `ID` field must hold the id column. A join that returns one ID on several rows can lose that ID's rows past a batch boundary, since the next batch starts after that ID.
+- A `Preload` joins into the query; a `ThenLoad` runs its own query for each batch. With `StreamingGenerator` that query needs a second connection, so it fails in a transaction and waits until `ctx` ends on a pool of one connection.
+- A `Preload` with a nested `ThenLoad` keeps the models it loaded and must not be reused, so both generators reject it. `GeneratorByID` takes a function that builds the loads for each batch instead. It pages as `Generator` does, but reads only IDs above -1, also sends an empty last batch when the row count is 0 or a multiple of 1000, and closes the channel without an error when `ctx` ends.
 
 ## License
 
